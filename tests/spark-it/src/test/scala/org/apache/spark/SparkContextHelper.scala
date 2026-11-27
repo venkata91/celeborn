@@ -22,4 +22,8 @@ object SparkContextHelper {
     assert(SparkContext.getActive.isDefined)
     SparkContext.getActive.get.env
   }
+
+  /** Runs only the map side of a shuffle and waits for it, like AQE does for a query stage. */
+  def runMapStage(dep: ShuffleDependency[_, _, _]): MapOutputStatistics =
+    SparkContext.getActive.get.submitMapStage(dep).get()
 }

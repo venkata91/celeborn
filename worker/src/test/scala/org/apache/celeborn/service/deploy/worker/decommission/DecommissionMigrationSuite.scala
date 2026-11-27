@@ -52,6 +52,23 @@ object TargetedDecommissionSignalChecker {
     Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap[
       CelebornConf,
       java.lang.Boolean]()))
+
+  /** Decommissions `worker` on its next check. The latch opens once it reaches Exit. */
+  def decommission(worker: Worker): CountDownLatch = {
+    val exited = new CountDownLatch(1)
+    // The default exit action sleeps then calls System.exit, which would end the test JVM.
+    worker.workerStatusManager.systemExitAction = () =>
+      ThreadUtils.newThread(
+        new Runnable {
+          override def run(): Unit = {
+            worker.decommissionWorker()
+            exited.countDown()
+          }
+        },
+        "test-decommission").start()
+    targets.add(worker.conf)
+    exited
+  }
 }
 
 class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
@@ -128,21 +145,11 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
       val victimId = victim.workerInfo.toUniqueId
       assert(slotsOn(victim) > 0)
 
-      // The default exit action sleeps then calls System.exit, which would end the test JVM.
-      val exited = new CountDownLatch(1)
-      victim.workerStatusManager.systemExitAction = () =>
-        ThreadUtils.newThread(
-          new Runnable {
-            override def run(): Unit = {
-              victim.decommissionWorker()
-              exited.countDown()
-            }
-          },
-          "test-decommission").start()
+      var exited: CountDownLatch = null
       var start = 0L
       def startDecommission(): Unit = {
         start = System.currentTimeMillis()
-        TargetedDecommissionSignalChecker.targets.add(victim.conf)
+        exited = TargetedDecommissionSignalChecker.decommission(victim)
       }
 
       if (midStage) {
