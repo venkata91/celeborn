@@ -1098,6 +1098,12 @@ object ControlMessages extends Logging {
 
     case pb: PbApplicationMetaRequest =>
       new TransportMessage(MessageType.APPLICATION_META_REQUEST, pb.toByteArray)
+
+    case pb: PbMigratePartitions =>
+      new TransportMessage(MessageType.MIGRATE_PARTITIONS, pb.toByteArray)
+
+    case pb: PbMigratePartitionsResponse =>
+      new TransportMessage(MessageType.MIGRATE_PARTITIONS_RESPONSE, pb.toByteArray)
   }
 
   // TODO change return type to GeneratedMessageV3
@@ -1612,6 +1618,12 @@ object ControlMessages extends Logging {
 
       case APPLICATION_META_REQUEST_VALUE =>
         PbApplicationMetaRequest.parseFrom(message.getPayload)
+
+      case MIGRATE_PARTITIONS_VALUE =>
+        PbMigratePartitions.parseFrom(message.getPayload)
+
+      case MIGRATE_PARTITIONS_RESPONSE_VALUE =>
+        PbMigratePartitionsResponse.parseFrom(message.getPayload)
 
       case REPORT_BARRIER_STAGE_ATTEMPT_FAILURE_VALUE =>
         PbReportBarrierStageAttemptFailure.parseFrom(message.getPayload)

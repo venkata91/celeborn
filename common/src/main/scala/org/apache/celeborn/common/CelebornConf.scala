@@ -993,6 +993,12 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
     get(CLIENT_SHUFFLE_DYNAMIC_RESOURCE_ENABLED)
   def clientShuffleDynamicResourceUpdateTime: Long =
     get(CLIENT_SHUFFLE_DYNAMIC_RESOURCE_UPDATE_TIME)
+  def clientShuffleDecommissionMigrationEnabled: Boolean =
+    get(CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ENABLED)
+  def clientShuffleDecommissionMigrationAskTimeout: RpcTimeout =
+    new RpcTimeout(
+      get(CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ASK_TIMEOUT).milli,
+      CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ASK_TIMEOUT.key)
   def appHeartbeatTimeoutMs: Long = get(APPLICATION_HEARTBEAT_TIMEOUT)
   def dfsExpireDirsTimeoutMS: Long = get(DFS_EXPIRE_DIRS_TIMEOUT)
   def appHeartbeatIntervalMs: Long = get(APPLICATION_HEARTBEAT_INTERVAL)
@@ -1396,6 +1402,9 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def workerDecommissionSignalChecker: String = get(WORKER_DECOMMISSION_SIGNAL_CHECKER)
   def workerDecommissionSignalCheckInterval: Long = get(WORKER_DECOMMISSION_SIGNAL_CHECK_INTERVAL)
   def workerDecommissionSignalFilePath: Option[String] = get(WORKER_DECOMMISSION_SIGNAL_FILE_PATH)
+  def workerDecommissionMigrationEnabled: Boolean = get(WORKER_DECOMMISSION_MIGRATION_ENABLED)
+  def workerDecommissionMigrationPushBufferSize: Long =
+    get(WORKER_DECOMMISSION_MIGRATION_PUSH_BUFFER_SIZE)
 
   // //////////////////////////////////////////////////////
   //            Graceful Shutdown & Recover              //
@@ -4668,6 +4677,27 @@ object CelebornConf extends Logging {
       .stringConf
       .createOptional
 
+  val WORKER_DECOMMISSION_MIGRATION_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.worker.decommission.migration.enabled")
+      .categories("worker")
+      .doc("Prototype. When true, a decommissioning worker accepts requests from the " +
+        "LifecycleManager to copy its committed shuffle files to other workers, and stops " +
+        "waiting for a shuffle once every location of it has moved. Needs " +
+        "`celeborn.client.shuffle.decommission.migration.enabled` on the application side.")
+      .version("1.0.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val WORKER_DECOMMISSION_MIGRATION_PUSH_BUFFER_SIZE: ConfigEntry[Long] =
+    buildConf("celeborn.worker.decommission.migration.pushBufferSize")
+      .categories("worker")
+      .doc("Max bytes of whole batches a decommissioning worker sends in one push when it " +
+        "copies a shuffle file to another worker.")
+      .version("1.0.0")
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(v => v > 0, "must be positive")
+      .createWithDefaultString("4m")
+
   val WORKER_GRACEFUL_SHUTDOWN_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.worker.graceful.shutdown.enabled")
       .categories("worker")
@@ -5825,6 +5855,26 @@ object CelebornConf extends Logging {
       .timeConf(TimeUnit.MILLISECONDS)
       .checkValue(_ >= 0, "Must be non-negative.")
       .createWithDefaultString("30s")
+
+  val CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ENABLED: ConfigEntry[Boolean] =
+    buildConf("celeborn.client.shuffle.decommission.migration.enabled")
+      .categories("client")
+      .version("1.0.0")
+      .doc("Prototype. When true, the LifecycleManager moves the committed partitions of " +
+        "finished stages off workers that report decommission, so they can exit without " +
+        "waiting for the shuffle to expire. Needs " +
+        "`celeborn.worker.decommission.migration.enabled` on the workers.")
+      .booleanConf
+      .createWithDefault(false)
+
+  val CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ASK_TIMEOUT: ConfigEntry[Long] =
+    buildConf("celeborn.client.shuffle.decommission.migration.askTimeout")
+      .categories("client")
+      .version("1.0.0")
+      .doc("How long the LifecycleManager waits for a decommissioning worker to copy the " +
+        "files of one shuffle.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .createWithDefaultString("10min")
 
   val CLIENT_PUSH_STAGE_END_TIMEOUT: ConfigEntry[Long] =
     buildConf("celeborn.client.push.stageEnd.timeout")

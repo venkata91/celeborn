@@ -276,6 +276,12 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   }
   private val changePartitionManager = new ChangePartitionManager(conf, this)
   private val releasePartitionManager = new ReleasePartitionManager(conf, this)
+  private val decommissionMigrationManager =
+    if (conf.clientShuffleDecommissionMigrationEnabled) {
+      Some(new DecommissionMigrationManager(conf, this))
+    } else {
+      None
+    }
 
   private val messagesHelper: TransportMessagesHelper = new TransportMessagesHelper()
 
@@ -302,6 +308,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     heartbeater.start()
     changePartitionManager.start()
     releasePartitionManager.start()
+    decommissionMigrationManager.foreach(registerWorkerStatusListener)
   }
 
   override def onStart(): Unit = {
@@ -324,6 +331,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     commitManager.stop()
     changePartitionManager.stop()
     releasePartitionManager.stop()
+    decommissionMigrationManager.foreach(_.stop())
     ThreadUtils.shutdown(replicaReleasePool)
     heartbeater.stop()
 
@@ -1436,7 +1444,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
    * @param slots         WorkerResource to reserve slots
    * @return List of reserving slot failed workers
    */
-  private def reserveSlots(
+  private[client] def reserveSlots(
       shuffleId: Int,
       slots: WorkerResource,
       isSegmentGranularityVisible: Boolean = false): util.List[WorkerInfo] = {
@@ -2372,7 +2380,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     }
   }
 
-  private def invalidatedBroadcastGetReducerFileGroupResponse(shuffleId: Int): Unit = {
+  private[client] def invalidatedBroadcastGetReducerFileGroupResponse(shuffleId: Int): Unit = {
     invalidatedBroadcastCallback match {
       case Some(c) => c.accept(shuffleId)
       case _ =>

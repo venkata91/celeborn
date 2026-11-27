@@ -34,7 +34,7 @@ import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.metrics.MetricsSystem
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, StorageInfo}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbMigratePartitions, StorageInfo}
 import org.apache.celeborn.common.protocol.message.ControlMessages._
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc._
@@ -67,6 +67,7 @@ private[deploy] class Controller(
   var createWriterThreadPool: ThreadPoolExecutor = _
   val minPartitionSizeToEstimate = conf.minPartitionSizeToEstimate
   var shutdown: AtomicBoolean = _
+  var partitionMigrator: PartitionMigrator = _
   val defaultPushdataTimeout = conf.pushDataTimeoutMs
   val mockCommitFilesFailure = conf.testMockCommitFilesFailure
   val shuffleCommitTimeout = conf.workerShuffleCommitTimeout
@@ -88,6 +89,7 @@ private[deploy] class Controller(
     asyncReplyPool = worker.asyncReplyPool
     createWriterThreadPool = worker.createWriterThreadPool
     shutdown = worker.shutdown
+    partitionMigrator = worker.partitionMigrator
 
     commitFinishedChecker = worker.commitFinishedChecker
     commitFinishedChecker.scheduleWithFixedDelay(
@@ -166,6 +168,10 @@ private[deploy] class Controller(
     case DestroyWorkerSlots(shuffleKey, primaryLocations, replicaLocations, mockFailure) =>
       checkAuth(context, Utils.splitShuffleKey(shuffleKey)._1)
       handleDestroy(context, shuffleKey, primaryLocations, replicaLocations, mockFailure)
+
+    case pb: PbMigratePartitions =>
+      checkAuth(context, Utils.splitShuffleKey(pb.getShuffleKey)._1)
+      partitionMigrator.handle(context, pb)
   }
 
   private def handleReserveSlots(

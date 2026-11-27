@@ -200,6 +200,15 @@ abstract class CommitHandler(
     shufflePushFailedBatches.remove(shuffleId)
   }
 
+  def nextCommitEpoch(): Long = commitEpoch.incrementAndGet()
+
+  def getReducerFileGroups(shuffleId: Int)
+      : ConcurrentHashMap[Integer, util.Set[PartitionLocation]] =
+    reducerFileGroupsMap.get(shuffleId)
+
+  // Called after locations in the file groups change, so readers don't get a stale reply.
+  def invalidateReducerFileGroupCache(shuffleId: Int): Unit = {}
+
   /**
    * For reduce partition if shuffle registered and corresponding map finished, reply true.
    * For map partition would always return false, as one mapper attempt finished don't mean mapper ended.

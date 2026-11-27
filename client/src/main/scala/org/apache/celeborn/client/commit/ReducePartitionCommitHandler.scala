@@ -195,6 +195,10 @@ class ReducePartitionCommitHandler(
     super.removeExpiredShuffle(shuffleId)
   }
 
+  override def invalidateReducerFileGroupCache(shuffleId: Int): Unit = {
+    getReducerFileGroupRpcCache.invalidate(shuffleId)
+  }
+
   override def tryFinalCommit(
       shuffleId: Int,
       recordWorkerFailure: ShuffleFailedWorkers => Unit): Boolean = {

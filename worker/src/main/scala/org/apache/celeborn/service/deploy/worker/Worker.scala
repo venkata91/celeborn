@@ -392,6 +392,7 @@ private[celeborn] class Worker(
       conf.workerCleanThreads)
   val asyncReplyPool: ScheduledExecutorService =
     ThreadUtils.newDaemonSingleThreadScheduledExecutor("worker-rpc-async-replier")
+  val partitionMigrator = new PartitionMigrator(conf, this)
   var createWriterThreadPool: ThreadPoolExecutor = _
   val timer = new HashedWheelTimer(ThreadUtils.namedSingleThreadFactory("worker-timer"))
 
@@ -707,6 +708,7 @@ private[celeborn] class Worker(
       if (decommissionSignalMonitor != null) {
         decommissionSignalMonitor.stop()
       }
+      partitionMigrator.stop()
       if (sendHeartbeatTask != null) {
         if (exitKind == CelebornExitKind.WORKER_GRACEFUL_SHUTDOWN) {
           sendHeartbeatTask.cancel(false)
@@ -1218,12 +1220,12 @@ private[celeborn] class Worker(
 
     def waitTime: Long = waitTimes * interval
 
-    while (!storageManager.shuffleKeySet().isEmpty && waitTime + interval < timeout) {
+    while (!pendingDecommissionShuffleKeys().isEmpty && waitTime + interval < timeout) {
       Thread.sleep(interval)
       waitTimes += 1
     }
 
-    val unreleasedShuffleKeys = storageManager.shuffleKeySet()
+    val unreleasedShuffleKeys = pendingDecommissionShuffleKeys()
     if (unreleasedShuffleKeys.isEmpty) {
       logInfo(s"Waiting for all shuffle expired cost ${waitTime}ms.")
     } else {
@@ -1231,6 +1233,13 @@ private[celeborn] class Worker(
         s"unreleased shuffle: \n${unreleasedShuffleKeys.asScala.mkString("[", ", ", "]")}")
     }
     workerStatusManager.transitionState(State.Exit)
+  }
+
+  // Shuffles whose locations all migrated are served by other workers now, so don't wait.
+  private def pendingDecommissionShuffleKeys(): JHashSet[String] = {
+    val keys = storageManager.shuffleKeySet()
+    keys.removeAll(partitionMigrator.releasedShuffleKeys)
+    keys
   }
 
   def exitImmediately(): Unit = {
