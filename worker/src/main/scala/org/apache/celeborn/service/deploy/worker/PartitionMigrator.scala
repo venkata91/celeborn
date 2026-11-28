@@ -22,7 +22,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.{Paths, StandardOpenOption}
 import java.util.{List => JList, Set => JSet}
-import java.util.concurrent.{ConcurrentHashMap, ExecutorService, Semaphore, TimeUnit}
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ExecutorService, Semaphore, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import java.util.zip.CRC32
 
@@ -73,6 +73,10 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
   // Destination side: migration id of each slot a migration reserved.
   private val tags = new ConcurrentHashMap[String, java.lang.Long]()
   private val reserveLock = new Object
+  // A checksum reads the whole copy, so it runs here rather than on the commit pool.
+  private val checksumPool = ThreadUtils.newDaemonCachedThreadPool(
+    "worker-decommission-checksum",
+    filesPerDisk * math.max(1, worker.storageManager.mountPoints.size))
 
   private def key(shuffleKey: String, uniqueId: String): String = s"$shuffleKey-$uniqueId"
 
@@ -178,9 +182,29 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
       }.asJava
     }
 
-  /** CRC32 of a committed copy, or -1 if the slot wasn't reserved by a migration. */
-  def checksumIfTagged(shuffleKey: String, uniqueId: String, path: String): Long = {
-    if (!tags.containsKey(key(shuffleKey, uniqueId))) return -1L
+  def isTagged(shuffleKey: String, uniqueId: String): Boolean =
+    tags.containsKey(key(shuffleKey, uniqueId))
+
+  /**
+   * After `commit`, sets the CRC32 of the committed copy it left in `toChecksum`, if any. A copy
+   * that can't be read keeps checksum -1, which the LifecycleManager refuses.
+   */
+  def checksumAfter(
+      commit: CompletableFuture[Void],
+      toChecksum: AtomicReference[(StorageInfo, String)]): CompletableFuture[Void] =
+    commit.thenRunAsync(
+      new Runnable {
+        override def run(): Unit = Option(toChecksum.get()).foreach { case (info, path) =>
+          try {
+            info.setChecksum(checksum(path))
+          } catch {
+            case e: IOException => logWarning(s"Failed to checksum $path.", e)
+          }
+        }
+      },
+      checksumPool)
+
+  private def checksum(path: String): Long = {
     val crc = new CRC32()
     val buf = ByteBuffer.allocate(64 * 1024)
     val channel = FileChannel.open(Paths.get(path), StandardOpenOption.READ)
@@ -211,6 +235,7 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
   def stop(): Unit = {
     copies.values().asScala.foreach(_.cancelled = true)
     pools.values().asScala.foreach(_.shutdownNow())
+    checksumPool.shutdownNow()
   }
 
   // For tests.
@@ -345,9 +370,7 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
             crc.update(body)
             if (corruptPush && index == 0)
               body(body.length - 1) = (body(body.length - 1) ^ 1).toByte
-            if (!permits.tryAcquire(waitMs, TimeUnit.MILLISECONDS)) {
-              throw new IOException(s"no push reply in ${waitMs}ms")
-            }
+            acquire(permits, 1, waitMs)
             client.pushData(
               new PushData(
                 PartitionLocation.Mode.REPLICA.mode(),
@@ -358,9 +381,7 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
               new Callback(body.length, permits))
           case _ =>
         }
-        if (!permits.tryAcquire(pushesPerFile, waitMs, TimeUnit.MILLISECONDS)) {
-          throw new IOException(s"no push reply in ${waitMs}ms")
-        }
+        acquire(permits, pushesPerFile, waitMs)
         Option(pushFailure.get()).foreach(msg => throw new IOException(msg))
         if (ackedBytes.get() != request.getFileSize) {
           throw new IOException(
@@ -369,6 +390,17 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
         checksum = crc.getValue
       } finally {
         channel.close()
+      }
+    }
+
+    // Waits in short slices, so a cancelled copy gives its thread back soon.
+    private def acquire(permits: Semaphore, n: Int, waitMs: Long): Unit = {
+      val deadline = System.currentTimeMillis() + waitMs
+      while (!permits.tryAcquire(n, 100, TimeUnit.MILLISECONDS)) {
+        if (cancelled) throw new IOException("cancelled")
+        if (System.currentTimeMillis() >= deadline) {
+          throw new IOException(s"no push reply in ${waitMs}ms")
+        }
       }
     }
 

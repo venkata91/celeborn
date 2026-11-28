@@ -623,6 +623,14 @@ public class SparkUtils {
   public static Map<Integer, Tuple2<Broadcast<TransportMessage>, byte[]>>
       getReducerFileGroupResponseBroadcasts = JavaUtils.newConcurrentHashMap();
 
+  /**
+   * The broadcast a newer version of the shuffle's file groups replaced. An executor may still be
+   * reading its handle, so it's destroyed at the next replacement or with the shuffle.
+   */
+  @VisibleForTesting
+  public static Map<Integer, Broadcast<TransportMessage>>
+      retiredGetReducerFileGroupResponseBroadcasts = JavaUtils.newConcurrentHashMap();
+
   /** The serialized handle of the shuffle's existing broadcast, or null if it has none. */
   public static byte[] getCachedSerializedGetReducerFileGroupResponse(Integer shuffleId) {
     return shuffleBroadcastLock.withLock(
@@ -730,10 +738,41 @@ public class SparkUtils {
             if (cachedSerializeGetReducerFileGroupResponse != null) {
               cachedSerializeGetReducerFileGroupResponse._1().destroy();
             }
+            Broadcast<TransportMessage> retired =
+                retiredGetReducerFileGroupResponseBroadcasts.remove(shuffleId);
+            if (retired != null) {
+              retired.destroy();
+            }
           } catch (Throwable e) {
             LOG.error(
                 "Failed to invalidate serialized GetReducerFileGroupResponse for shuffle: "
                     + shuffleId,
+                e);
+          }
+          return null;
+        });
+  }
+
+  /**
+   * Stops handing out the shuffle's broadcast, but keeps it readable for executors that have it.
+   */
+  public static void retireSerializedGetReducerFileGroupResponse(Integer shuffleId) {
+    shuffleBroadcastLock.withLock(
+        shuffleId,
+        () -> {
+          try {
+            Tuple2<Broadcast<TransportMessage>, byte[]> live =
+                getReducerFileGroupResponseBroadcasts.remove(shuffleId);
+            if (live != null) {
+              Broadcast<TransportMessage> older =
+                  retiredGetReducerFileGroupResponseBroadcasts.put(shuffleId, live._1());
+              if (older != null) {
+                older.destroy();
+              }
+            }
+          } catch (Throwable e) {
+            LOG.error(
+                "Failed to retire serialized GetReducerFileGroupResponse for shuffle: " + shuffleId,
                 e);
           }
           return null;

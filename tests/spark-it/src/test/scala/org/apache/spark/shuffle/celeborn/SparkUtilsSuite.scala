@@ -267,4 +267,57 @@ class SparkUtilsSuite extends AnyFunSuite
       SparkUtils.getReducerFileGroupResponseBroadcastNum.set(0)
     }
   }
+
+  test("a replaced GetReducerFileGroupResponse broadcast stays readable until the next one") {
+    val sparkConf = new SparkConf().setAppName("rss-demo").setMaster("local[2,3]")
+    val sparkSession = SparkSession.builder()
+      .config(updateSparkConf(sparkConf, ShuffleMode.HASH))
+      .config("spark.celeborn.shuffle.forceFallback.partition.enabled", false)
+      .getOrCreate()
+
+    try {
+      val shuffleId = Integer.MAX_VALUE
+      def response(host: String) = GetReducerFileGroupResponse(
+        StatusCode.SUCCESS,
+        Map(Integer.valueOf(0) -> Set(new PartitionLocation(
+          0,
+          1,
+          host,
+          1,
+          2,
+          3,
+          4,
+          PartitionLocation.Mode.REPLICA)).asJava).asJava,
+        Array(1),
+        Set(Integer.valueOf(0)).asJava)
+      def live = SparkUtils.getReducerFileGroupResponseBroadcasts.get(shuffleId)._1
+      def hostIn(bytes: Array[Byte]) =
+        SparkUtils.deserializeGetReducerFileGroupResponse(shuffleId, bytes)
+          .fileGroup.get(0).asScala.head.getHost
+
+      val first = SparkUtils.serializeGetReducerFileGroupResponse(shuffleId, response("first"))
+      val firstBroadcast = live
+      // An executor that got the first handle before the swap can still read it.
+      SparkUtils.retireSerializedGetReducerFileGroupResponse(shuffleId)
+      assert(SparkUtils.getCachedSerializedGetReducerFileGroupResponse(shuffleId) == null)
+      assert(firstBroadcast.isValid)
+      assert(hostIn(first) == "first")
+
+      val second = SparkUtils.serializeGetReducerFileGroupResponse(shuffleId, response("second"))
+      val secondBroadcast = live
+      assert(hostIn(second) == "second")
+      SparkUtils.retireSerializedGetReducerFileGroupResponse(shuffleId)
+      assert(!firstBroadcast.isValid)
+      assert(secondBroadcast.isValid)
+
+      SparkUtils.invalidateSerializedGetReducerFileGroupResponse(shuffleId)
+      assert(!secondBroadcast.isValid)
+      assert(SparkUtils.retiredGetReducerFileGroupResponseBroadcasts.isEmpty)
+    } finally {
+      sparkSession.stop()
+      SparkUtils.getReducerFileGroupResponseBroadcasts.clear()
+      SparkUtils.retiredGetReducerFileGroupResponseBroadcasts.clear()
+      SparkUtils.getReducerFileGroupResponseBroadcastNum.set(0)
+    }
+  }
 }

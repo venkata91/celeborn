@@ -631,6 +631,37 @@ public abstract class CelebornInputStream extends InputStream {
     }
 
     private ByteBuf getNextChunk() throws IOException {
+      try {
+        return fetchNextChunk();
+      } catch (CelebornIOException e) {
+        throw movedMidFile(e);
+      }
+    }
+
+    /**
+     * A reader that got data from a file stays on that worker. If the worker went away because
+     * decommission moved the file, fail the task rather than the stage, so the task's retry reads
+     * the copy from the start.
+     */
+    private IOException movedMidFile(CelebornIOException e) {
+      if (!locateMovedLocations || !fileDataReturned || currentReader == null) {
+        return e;
+      }
+      PartitionLocation failed = currentReader.getLocation();
+      PartitionLocation moved = shuffleClient.locateMovedPartition(shuffleId, partitionId, failed);
+      if (moved == null) {
+        return e;
+      }
+      return new MovedPartitionReadException(
+          "Read of "
+              + failed
+              + " failed after it returned data, and the file moved to "
+              + moved.hostAndFetchPort()
+              + ". Retry the task to read the copy.",
+          e);
+    }
+
+    private ByteBuf fetchNextChunk() throws IOException {
       while (fetchChunkRetryCnt < fetchChunkMaxRetry) {
         try {
           if (isExcluded(currentReader.getLocation())) {
@@ -1089,7 +1120,8 @@ public abstract class CelebornInputStream extends InputStream {
         } else {
           ioe = new IOException(e);
         }
-        if (exceptionMaker != null) {
+        // The map output is intact on the copy, so only the task needs to run again.
+        if (exceptionMaker != null && !(e instanceof MovedPartitionReadException)) {
           if (shuffleClient.reportShuffleFetchFailure(appShuffleId, shuffleId, taskId)) {
             /*
              * [[ExceptionMaker.makeFetchFailureException]], for spark applications with celeborn.client.spark.stageRerun.enabled enabled will result in creating

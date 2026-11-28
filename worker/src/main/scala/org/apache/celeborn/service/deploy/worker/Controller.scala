@@ -433,7 +433,8 @@ private[deploy] class Controller(
     val tasks = ArrayBuffer[CompletableFuture[Void]]()
     if (uniqueIds != null) {
       uniqueIds.asScala.foreach { uniqueId =>
-        val task = CompletableFuture.runAsync(
+        val toChecksum = new AtomicReference[(StorageInfo, String)]()
+        val commit = CompletableFuture.runAsync(
           new Runnable {
             override def run(): Unit = {
               try {
@@ -464,10 +465,7 @@ private[deploy] class Controller(
                     val storageInfo = fileWriter.getStorageInfo
                     val diskFile = fileWriter.getDiskFileInfo
                     if (!isPrimary && diskFile != null && !diskFile.isDFS) {
-                      storageInfo.setChecksum(partitionMigrator.checksumIfTagged(
-                        shuffleKey,
-                        uniqueId,
-                        diskFile.getFilePath))
+                      toChecksum.set((storageInfo, diskFile.getFilePath))
                     }
                     committedStorageInfos.put(uniqueId, storageInfo)
                     if (fileWriter.getMapIdBitMap != null) {
@@ -493,6 +491,13 @@ private[deploy] class Controller(
             }
           },
           commitThreadPool)
+        // Only migrated copies get a checksum.
+        val task =
+          if (!isPrimary && partitionMigrator.isTagged(shuffleKey, uniqueId)) {
+            partitionMigrator.checksumAfter(commit, toChecksum)
+          } else {
+            commit
+          }
         tasks.append(task)
       }
     }

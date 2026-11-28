@@ -256,6 +256,8 @@ public class SparkShuffleManager implements ShuffleManager {
                         shuffleId, getReducerFileGroupResponse));
             lifecycleManager.registerInvalidatedBroadcastCallback(
                 shuffleId -> SparkUtils.invalidateSerializedGetReducerFileGroupResponse(shuffleId));
+            lifecycleManager.registerRetiredBroadcastCallback(
+                shuffleId -> SparkUtils.retireSerializedGetReducerFileGroupResponse(shuffleId));
           }
         }
       }

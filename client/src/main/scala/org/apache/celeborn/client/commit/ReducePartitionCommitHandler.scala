@@ -209,7 +209,7 @@ class ReducePartitionCommitHandler(
     val version = fileGroupVersion(shuffleId)
     withBroadcastLock(shuffleId) {
       if (Option(broadcastVersions.get(shuffleId)).exists(_ < version)) {
-        lifecycleManager.invalidatedBroadcastGetReducerFileGroupResponse(shuffleId)
+        lifecycleManager.retiredBroadcastGetReducerFileGroupResponse(shuffleId)
         broadcastVersions.remove(shuffleId)
       }
     }
@@ -618,7 +618,7 @@ class ReducePartitionCommitHandler(
       } else {
         // The Spark side hands back a shuffle's existing broadcast, so drop an older one first.
         if (live.exists(_ < version)) {
-          lifecycleManager.invalidatedBroadcastGetReducerFileGroupResponse(shuffleId)
+          lifecycleManager.retiredBroadcastGetReducerFileGroupResponse(shuffleId)
         }
         val bytes = lifecycleManager.broadcastGetReducerFileGroupResponse(shuffleId, response)
         if (bytes.exists(_.nonEmpty)) broadcastVersions.put(shuffleId, version)

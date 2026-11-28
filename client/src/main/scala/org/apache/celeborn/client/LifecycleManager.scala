@@ -2341,6 +2341,11 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     invalidatedBroadcastCallback = Some(call)
   }
 
+  @volatile private var retiredBroadcastCallback: Option[Consumer[Integer]] = None
+  def registerRetiredBroadcastCallback(call: Consumer[Integer]): Unit = {
+    retiredBroadcastCallback = Some(call)
+  }
+
   def invalidateLatestMaxLocsCache(shuffleId: Int): Unit = {
     registerShuffleResponseRpcCache.invalidate(shuffleId)
   }
@@ -2409,6 +2414,14 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     invalidatedBroadcastCallback match {
       case Some(c) => c.accept(shuffleId)
       case _ =>
+    }
+  }
+
+  // Replaced by a newer version: executors that already have the handle can still read it.
+  private[client] def retiredBroadcastGetReducerFileGroupResponse(shuffleId: Int): Unit = {
+    retiredBroadcastCallback match {
+      case Some(c) => c.accept(shuffleId)
+      case _ => invalidatedBroadcastGetReducerFileGroupResponse(shuffleId)
     }
   }
 

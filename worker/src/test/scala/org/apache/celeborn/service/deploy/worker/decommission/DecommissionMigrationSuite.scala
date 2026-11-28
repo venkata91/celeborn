@@ -17,7 +17,7 @@
 
 package org.apache.celeborn.service.deploy.worker.decommission
 
-import java.io.ByteArrayOutputStream
+import java.io.{ByteArrayOutputStream, InputStream}
 import java.nio.charset.StandardCharsets
 import java.util.{Collections, IdentityHashMap}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
@@ -33,12 +33,12 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.time.SpanSugar._
 
 import org.apache.celeborn.client.{LifecycleManager, ShuffleClientImpl}
-import org.apache.celeborn.client.read.MetricsCallback
+import org.apache.celeborn.client.read.{MetricsCallback, MovedPartitionReadException}
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
-import org.apache.celeborn.common.protocol.PartitionLocation
+import org.apache.celeborn.common.protocol.{PartitionLocation, StorageInfo}
 import org.apache.celeborn.common.protocol.PbWorkerStatus.State
-import org.apache.celeborn.common.util.{CelebornExitKind, ThreadUtils, Utils}
+import org.apache.celeborn.common.util.{CelebornExitKind, PbSerDeUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
 import org.apache.celeborn.service.deploy.worker.Worker
 
@@ -95,7 +95,7 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
       // at least two chunks, so their copies outlast the slow test's askTimeout.
       CelebornConf.TEST_WORKER_DECOMMISSION_MIGRATION_PUSH_DELAY.key -> "200ms")
     // Each test retires one worker, and the last one still needs a destination.
-    val (master, _) = setupMiniClusterWithRandomPorts(workerConf = workerConf, workerNum = 7)
+    val (master, _) = setupMiniClusterWithRandomPorts(workerConf = workerConf, workerNum = 9)
     masterPort = master.conf.masterPort
   }
 
@@ -103,8 +103,10 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
     shutdownMiniCluster()
   }
 
+  private def unit(mapId: Int, partitionId: Int): String = s"map-$mapId-partition-$partitionId-"
+  private def units(partitionId: Int): Int = 256 + partitionId * 64
   private def payload(mapId: Int, partitionId: Int): String =
-    s"map-$mapId-partition-$partitionId-" * (256 + partitionId * 64)
+    unit(mapId, partitionId) * units(partitionId)
 
   private def locationsWithPeers(
       groups: java.util.Map[Integer, java.util.Set[PartitionLocation]]): Seq[PartitionLocation] =
@@ -146,19 +148,24 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
     def shuffleKey(shuffleId: Int): String =
       Utils.makeShuffleKey(lifecycleManager.appUniqueId, shuffleId)
 
-    def push(shuffleId: Int, mapId: Int): Unit = (0 until numPartitions).foreach { partitionId =>
-      val bytes = payload(mapId, partitionId).getBytes(StandardCharsets.UTF_8)
-      shuffleClient.pushData(
-        shuffleId,
-        mapId,
-        0,
-        partitionId,
-        bytes,
-        0,
-        bytes.length,
-        numMappers,
-        numPartitions)
-    }
+    // Each push is one batch. A batch of at least a chunk closes a chunk on the worker.
+    def push(shuffleId: Int, mapId: Int, unitsPerPush: Int = Int.MaxValue): Unit =
+      (0 until numPartitions).foreach { partitionId =>
+        (0 until units(partitionId) by unitsPerPush).foreach { from =>
+          val n = math.min(unitsPerPush, units(partitionId) - from)
+          val bytes = (unit(mapId, partitionId) * n).getBytes(StandardCharsets.UTF_8)
+          shuffleClient.pushData(
+            shuffleId,
+            mapId,
+            0,
+            partitionId,
+            bytes,
+            0,
+            bytes.length,
+            numMappers,
+            numPartitions)
+        }
+      }
 
     /** The live worker holding the most slots of the shuffle. */
     def victim(shuffleId: Int): Worker = {
@@ -183,22 +190,24 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
     def groups(shuffleId: Int): java.util.Map[Integer, java.util.Set[PartitionLocation]] =
       handler(shuffleId).getReducerFileGroups(shuffleId)
 
+    def open(shuffleId: Int, partitionId: Int): InputStream =
+      shuffleClient.readPartition(shuffleId, partitionId, 0, 0, 0, Int.MaxValue, metricsCallback)
+
     def readAndCheck(shuffleId: Int): Unit = (0 until numPartitions).foreach { partitionId =>
-      val in = shuffleClient.readPartition(
-        shuffleId,
-        partitionId,
-        0,
-        0,
-        0,
-        Int.MaxValue,
-        metricsCallback)
+      val in = open(shuffleId, partitionId)
       val out = new ByteArrayOutputStream()
       try IOUtils.copy(in, out)
       finally in.close()
       val read = new String(out.toByteArray, StandardCharsets.UTF_8)
       val expected = (0 until numMappers).map(payload(_, partitionId))
       assert(read.length == expected.map(_.length).sum, s"partition $partitionId")
-      expected.foreach(e => assert(read.contains(e), s"partition $partitionId"))
+      // Batches may come in any order, so count each mapper's units.
+      (0 until numMappers).foreach { mapId =>
+        val u = unit(mapId, partitionId)
+        assert(
+          read.split(java.util.regex.Pattern.quote(u), -1).length - 1 == units(partitionId),
+          s"partition $partitionId, map $mapId")
+      }
     }
 
     def close(): Unit = {
@@ -260,6 +269,9 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
         (l.getUniqueId, l.getWorker.toUniqueId) ->
           (l.getStorageInfo.getFileSize, new java.util.ArrayList(l.getStorageInfo.getChunkOffsets))
       }.toMap
+      // A reply may still be serializing these, so swaps must leave them as they are.
+      val setsBefore = groups.values().asScala.toList
+      val peersBefore = setsBefore.flatMap(_.asScala).map(l => (l, l.getPeer))
       if (!midStage) {
         assert(victimIds.nonEmpty)
         startDecommission()
@@ -270,6 +282,8 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
 
       val after = locationsWithPeers(groups)
       assert(after.forall(_.getWorker.toUniqueId != victimId))
+      peersBefore.foreach { case (l, peer) => assert(l.getPeer eq peer, l) }
+      setsBefore.foreach(set => PbSerDeUtils.toPbPackedPartitionLocationsPair(set.asScala.toList))
       victimIds.foreach { id =>
         assert(after.exists(l =>
           l.getUniqueId == id && l.getMode == PartitionLocation.Mode.REPLICA))
@@ -363,6 +377,89 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
       // Once the app drops the shuffle, the victim has nothing to wait for.
       app.lifecycleManager.unregisterShuffle(1)
       retire(victim, exited)
+    } finally {
+      app.close()
+    }
+  }
+
+  test("a DFS file on the worker keeps its shuffle from being released") {
+    val app = new TestApp("app-decommission-dfs", replicate = false)
+    try {
+      (0 until numMappers).foreach(app.push(1, _))
+      val victim = app.victim(1)
+      val victimId = victim.workerInfo.toUniqueId
+      app.endStage(1)
+      val groups = app.groups(1)
+      val shuffleKey = app.shuffleKey(1)
+      // Readers of a DFS file still open a stream on its worker, which answers PARTITION_MOVED
+      // once released.
+      val dfs = locationsWithPeers(groups).find(_.getWorker.toUniqueId == victimId).get
+      val local = dfs.getStorageInfo
+      dfs.setStorageInfo(new StorageInfo(
+        StorageInfo.Type.HDFS,
+        local.getMountPoint,
+        local.isFinalResult,
+        local.getFilePath,
+        local.availableStorageTypes,
+        local.getFileSize,
+        local.getChunkOffsets))
+
+      val exited = TargetedDecommissionSignalChecker.decommission(victim)
+      eventually(timeout(2.minutes), interval(500.millis)) {
+        assert(locationsWithPeers(groups).filter(_.getWorker.toUniqueId == victimId) == Seq(dfs))
+      }
+      // A few more rounds, and the shuffle is still held.
+      Thread.sleep(3000)
+      assert(!victim.partitionMigrator.releasedShuffleKeys.contains(shuffleKey))
+      assert(exited.getCount == 1)
+
+      // As a local file it moves, and the worker can go.
+      dfs.setStorageInfo(local)
+      retire(victim, exited)
+      assert(locationsWithPeers(groups).forall(_.getWorker.toUniqueId != victimId))
+      app.readAndCheck(1)
+    } finally {
+      app.close()
+    }
+  }
+
+  test("a reader cut off mid-file fails its task rather than the stage") {
+    val app = new TestApp(
+      "app-decommission-mid-read",
+      replicate = false,
+      Map(
+        // One chunk in flight, so most of the file is still unread when the worker goes.
+        CelebornConf.CLIENT_FETCH_MAX_REQS_IN_FLIGHT.key -> "1",
+        CelebornConf.CLIENT_FETCH_MAX_RETRIES_FOR_EACH_REPLICA.key -> "1",
+        "celeborn.data.io.retryWait" -> "100ms"))
+    try {
+      // About 4.5k per push, so each push closes a chunk.
+      (0 until numMappers).foreach(app.push(1, _, unitsPerPush = 250))
+      val victim = app.victim(1)
+      val victimId = victim.workerInfo.toUniqueId
+      app.endStage(1)
+      val (partitionId, loc) = app.groups(1).asScala.toSeq
+        .flatMap { case (id, locs) => locs.asScala.map(l => (id.intValue(), l)) }
+        .filter(_._2.getWorker.toUniqueId == victimId)
+        .maxBy(_._2.getStorageInfo.getChunkOffsets.size)
+      assert(loc.getStorageInfo.getChunkOffsets.size > 4, loc)
+      // The stream's first file is then the one on the victim.
+      assert(app.groups(1).get(partitionId).size == 1)
+
+      val in = app.open(1, partitionId)
+      try {
+        assert(in.read() >= 0)
+        // The worker stops waiting for the paused reader after a second.
+        victim.conf.set(CelebornConf.TEST_WORKER_DECOMMISSION_MIGRATION_PUSH_DELAY.key, "0ms")
+        victim.conf.set(CelebornConf.WORKER_DECOMMISSION_MIGRATION_STREAM_IDLE_TIMEOUT.key, "1s")
+        retire(victim, TargetedDecommissionSignalChecker.decommission(victim))
+        // The reader doesn't switch to the copy. Its task fails without a fetch failure.
+        intercept[MovedPartitionReadException](IOUtils.copy(in, new ByteArrayOutputStream()))
+      } finally {
+        in.close()
+      }
+      // A new reader, like the task's retry, reads the copy.
+      app.readAndCheck(1)
     } finally {
       app.close()
     }

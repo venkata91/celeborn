@@ -85,6 +85,9 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
   private val rejected = mutable.HashSet[WorkerInfo]()
   // Shuffles the source worker no longer waits for, keyed by worker and shuffle id.
   private val released = mutable.HashSet[(String, Int)]()
+  // Workers an RPC failed on this round. The rest of the round skips them, so a hung worker
+  // costs one timeout per round rather than one per request.
+  private val unreachable = mutable.HashSet[WorkerInfo]()
 
   // For tests.
   private[celeborn] val refusedSwaps = new AtomicInteger()
@@ -119,8 +122,16 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
 
   private def tick(): Unit = {
     val shutting = lifecycleManager.workerStatusTracker.shuttingWorkers.asScala.toSet
+    unreachable.clear()
     accepted --= accepted.filterNot(shutting.contains)
     rejected --= rejected.filterNot(shutting.contains)
+    // A worker that comes back and shuts down again starts over, so does a new shuffle.
+    val shuttingIds = shutting.map(_.toUniqueId)
+    def current(workerId: String, shuffleId: Int): Boolean =
+      shuttingIds.contains(workerId) && lifecycleManager.registeredShuffle.contains(shuffleId)
+    released --= released.filterNot { case (w, id) => current(w, id) }
+    givenUp --= givenUp.filterNot(k => current(k.sourceId, k.shuffleId))
+    failures --= failures.keys.filterNot(k => current(k.sourceId, k.shuffleId)).toSeq
 
     // Stop work nobody needs: the source came back, or the shuffle is gone or failed.
     val (stale, live) = inFlight.values.toSeq.partition { m =>
@@ -139,8 +150,11 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
       endpointOf(worker).foreach { source =>
         if (accepted.contains(worker) || probe(source)) {
           accepted += worker
-          shuffleIds.filterNot(id => released.contains((worker.toUniqueId, id))).foreach {
-            shuffleId =>
+          // Once a request to the worker fails, the rest waits for the next round.
+          shuffleIds.iterator
+            .filterNot(id => released.contains((worker.toUniqueId, id)))
+            .takeWhile(_ => !unreachable.contains(source))
+            .foreach { shuffleId =>
               if (shuffleAlive(shuffleId)) {
                 plan(source, shuffleId)
                 maybeRelease(source, shuffleId)
@@ -149,7 +163,7 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
                 // needs it, so nothing has to move.
                 releaseShuffle(source, shuffleId)
               }
-          }
+            }
         }
       }
     }
@@ -188,14 +202,17 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
 
     val now = System.currentTimeMillis()
     val todo = locationsOn(groups, source).filter { case (_, old, _) =>
+      // Not copied, see maybeRelease.
+      val dfs = old.getStorageInfo != null && old.getStorageInfo.getType.isDFS
       val key = SourceKey(shuffleId, old.getUniqueId, source.toUniqueId)
-      !inFlight.contains(MoveKey(shuffleId, old.getUniqueId)) && !givenUp.contains(key) &&
-      failures.get(key).forall(_.nextAttemptAt <= now)
+      !dfs && !inFlight.contains(MoveKey(shuffleId, old.getUniqueId)) &&
+      !givenUp.contains(key) && failures.get(key).forall(_.nextAttemptAt <= now)
     }
     if (todo.isEmpty) return
 
     val candidates = allocated.values().asScala.map(_.workerInfo).filter { w =>
-      w != source && w.endpoint != null && lifecycleManager.workerStatusTracker.workerAvailable(w)
+      w != source && w.endpoint != null && !unreachable.contains(w) &&
+      lifecycleManager.workerStatusTracker.workerAvailable(w)
     }.toIndexedSeq
     nextMigrationId += 1
     val migrationId = nextMigrationId
@@ -313,6 +330,9 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
       handler.nextCommitEpoch())
     val verified =
       try {
+        if (unreachable.contains(dest)) {
+          throw new IllegalStateException("an earlier request to it failed this round")
+        }
         val res = dest.endpoint.askSync[CommitFilesResponse](commit, commitTimeout)
         val ok = res.committedReplicaIds.asScala.toSet
         copied.filter { case (m, _) => ok.contains(m.newLoc.getUniqueId) }.flatMap {
@@ -343,6 +363,7 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
         }
       } catch {
         case NonFatal(e) =>
+          unreachable += dest
           logWarning(s"Commit of migrated $shuffleId on ${dest.readableAddress()} failed.", e)
           Nil
       }
@@ -379,7 +400,11 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
     val current = Option(groups.get(m.partitionId)).map(_.asScala.toSeq).getOrElse(Nil)
     val entry = current.find(l => l == m.old || (l.hasPeer && l.getPeer == m.old))
     entry.exists { loc =>
-      val other = if (loc == m.old) loc.getPeer else loc
+      val oldIsPeer = loc != m.old
+      // A copy of the other location, since a reply may be serializing the current set and
+      // looks every peer up in it.
+      val other =
+        Option(if (oldIsPeer) loc else loc.getPeer).map(new PartitionLocation(_)).orNull
       // The copy's worker only saw the first map id of each push, so take the source's bitmap.
       val bitmap = Option(m.old.getMapIdBitMapIfPresent)
         .orElse(Option(other).flatMap(o => Option(o.getMapIdBitMapIfPresent)))
@@ -389,10 +414,15 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
         other.setPeer(m.newLoc)
       }
       // Swap in a new set so a reader building a reply sees either the old or the new view.
-      // When old was only a peer, the set keeps the other copy, which now points at newLoc.
       val updated = ConcurrentHashMap.newKeySet[PartitionLocation]()
       updated.addAll(current.asJava)
-      if (updated.remove(m.old)) updated.add(m.newLoc)
+      if (oldIsPeer) {
+        updated.remove(loc)
+        updated.add(other)
+      } else {
+        updated.remove(m.old)
+        updated.add(m.newLoc)
+      }
       groups.put(m.partitionId, updated)
       true
     }
@@ -405,6 +435,8 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
       givenUp.exists(k => k.shuffleId == shuffleId && k.sourceId == sourceId)
     val groups = lifecycleManager.commitManager.getCommitHandler(shuffleId)
       .getReducerFileGroups(shuffleId)
+    // DFS files stay too: their readers still open a stream on the source for the file's
+    // metadata, so the source has to stay until the shuffle goes.
     if (!busy && (groups == null || locationsOn(groups, source).isEmpty)) {
       releaseShuffle(source, shuffleId)
     }
@@ -429,10 +461,11 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
           .build()
         ask(source, cancel)
     }
-    moves.groupBy(m => (m.shuffleId, m.migrationId)).foreach {
-      case ((shuffleId, migrationId), group) =>
+    // An unreachable destination keeps its tagged slots until the shuffle expires there.
+    moves.filterNot(m => unreachable.contains(m.dest)).groupBy(m => (m.shuffleId, m.migrationId))
+      .foreach { case ((shuffleId, migrationId), group) =>
         lifecycleManager.destroySlotsWithRetry(shuffleId, slotsOf(group), migrationId)
-    }
+      }
     moves.foreach { m =>
       inFlight.remove(m.key)
       if (countFailure) recordFailure(m)
@@ -456,6 +489,7 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
   }
 
   private def release(source: WorkerInfo, shuffleKey: String): Boolean = {
+    if (unreachable.contains(source)) return false
     val request = PbReleaseDecommissionShuffle.newBuilder().setShuffleKey(shuffleKey).build()
     try {
       val res = source.endpoint.askSync[PbReleaseDecommissionShuffleResponse](request, askTimeout)
@@ -468,12 +502,14 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
       }
     } catch {
       case NonFatal(e) =>
+        unreachable += source
         logWarning(s"Release request to ${source.readableAddress()} failed.", e)
         false
     }
   }
 
   private def ask(source: WorkerInfo, request: AnyRef): Option[Seq[PbMigrationStatus]] = {
+    if (unreachable.contains(source)) return None
     try {
       val res = source.endpoint.askSync[PbMigrationStatusResponse](request, askTimeout)
       if (res.getStatus == StatusCode.SUCCESS.getValue) {
@@ -485,6 +521,7 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
       }
     } catch {
       case NonFatal(e) =>
+        unreachable += source
         logWarning(s"${request.getClass.getSimpleName} to ${source.readableAddress()} failed.", e)
         None
     }
@@ -493,8 +530,7 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
   private def describe(info: StorageInfo): String =
     s"${info.getFileSize} bytes, chunk offsets ${info.getChunkOffsets}"
 
-  // (partition id, location on the worker, its other copy or null), skipping DFS files since
-  // readers get those straight from DFS.
+  // (partition id, location on the worker, its other copy or null).
   private def locationsOn(
       groups: util.Map[Integer, util.Set[PartitionLocation]],
       worker: WorkerInfo): Seq[(Int, PartitionLocation, PartitionLocation)] = {
@@ -508,8 +544,6 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
           None
         }
       }
-    }.filterNot { case (_, loc, _) =>
-      loc.getStorageInfo != null && loc.getStorageInfo.getType.isDFS
     }
   }
 
