@@ -1237,17 +1237,23 @@ private[celeborn] class Worker(
     workerStatusManager.transitionState(State.Exit)
   }
 
-  // A reader that started a file here finishes it here, so wait for open streams to close. A
-  // stream whose reader died without ending it goes away when its shuffle expires.
+  // A reader that started a file here finishes it here, so wait while readers still fetch.
+  // Streams whose channel closed are dropped, and a stream idle for streamIdleTimeout stops
+  // counting. Streams that never fetched get PARTITION_MOVED, so they don't count either.
   private def drainFetchStreams(budgetMs: Long): Unit = {
     val start = System.currentTimeMillis()
-    def open: Int = fetchHandler.chunkStreamManager.getStreamsCount
-    logInfo(s"Waiting for $open open fetch streams to close.")
-    while (open > 0 && System.currentTimeMillis() - start < budgetMs) {
+    val idleMs = conf.workerDecommissionMigrationStreamIdleTimeout
+    val streams = fetchHandler.chunkStreamManager
+    def reading: Int = {
+      fetchHandler.dropClosedStreams()
+      streams.readingStreams(idleMs)
+    }
+    logInfo(s"Waiting for $reading reading fetch streams, ${streams.getStreamsCount} open.")
+    while (reading > 0 && System.currentTimeMillis() - start < budgetMs) {
       Thread.sleep(math.min(conf.workerDecommissionCheckInterval, 100L))
     }
     logInfo(s"Drained fetch streams for ${System.currentTimeMillis() - start}ms, " +
-      s"$open still open.")
+      s"$reading still reading, ${streams.getStreamsCount} open.")
   }
 
   // Shuffles whose locations all migrated are served by other workers now, so don't wait.

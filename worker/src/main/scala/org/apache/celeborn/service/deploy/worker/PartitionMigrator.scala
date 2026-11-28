@@ -18,70 +18,63 @@
 package org.apache.celeborn.service.deploy.worker
 
 import java.io.IOException
-import java.util.{ArrayList => JArrayList, Set => JSet}
-import java.util.concurrent.{ConcurrentHashMap, ExecutorService, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.{Paths, StandardOpenOption}
+import java.util.{List => JList, Set => JSet}
+import java.util.concurrent.{ConcurrentHashMap, ExecutorService, Semaphore, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
+import java.util.zip.CRC32
 
 import scala.collection.JavaConverters._
-import scala.concurrent.{Await, Promise}
-import scala.concurrent.duration.Duration
 import scala.util.control.NonFatal
 
 import io.netty.buffer.Unpooled
 
 import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.internal.Logging
-import org.apache.celeborn.common.meta.ReduceFileMeta
-import org.apache.celeborn.common.network.TransportContext
-import org.apache.celeborn.common.network.buffer.ManagedBuffer
-import org.apache.celeborn.common.network.client.{ChunkReceivedCallback, TransportClient, TransportClientFactory}
-import org.apache.celeborn.common.network.protocol.TransportMessage
-import org.apache.celeborn.common.network.server.BaseMessageHandler
-import org.apache.celeborn.common.network.util.TransportConf
+import org.apache.celeborn.common.meta.{DeviceInfo, DiskFileInfo}
+import org.apache.celeborn.common.network.buffer.NettyManagedBuffer
+import org.apache.celeborn.common.network.client.RpcResponseCallback
+import org.apache.celeborn.common.network.protocol.PushData
 import org.apache.celeborn.common.protocol._
 import org.apache.celeborn.common.protocol.PbWorkerStatus.State
+import org.apache.celeborn.common.protocol.message.ControlMessages.ReserveSlotsResponse
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc.RpcCallContext
-import org.apache.celeborn.common.unsafe.Platform
-import org.apache.celeborn.common.util.{PbSerDeUtils, ThreadUtils, Utils}
-import org.apache.celeborn.service.deploy.worker.storage.PartitionDataWriter
+import org.apache.celeborn.common.util.{JavaUtils, PbSerDeUtils, ThreadUtils}
 
 /**
  * Both ends of decommission migration.
  *
- * On a decommissioning worker it tracks the shuffles the LifecycleManager has released, so
- * decommission stops waiting for them and fetches for them get PARTITION_MOVED.
+ * On a decommissioning worker it copies committed files to replica slots the LifecycleManager
+ * reserved elsewhere, one REPLICA PushData per source chunk, so the copy gets the same chunk
+ * offsets. It also tracks the shuffles the LifecycleManager has released, so decommission stops
+ * waiting for them and fetches for them get PARTITION_MOVED.
  *
- * On a destination worker it pulls committed files from the decommissioning worker's fetch
- * server into replica slots the LifecycleManager reserved, then keeps the source's chunk
- * boundaries when the LifecycleManager commits the slot, so the copy has the same chunk layout.
+ * On a destination worker it tags the slots a migration reserved, so only that migration can
+ * destroy them, and checksums them at commit.
  */
 private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) extends Logging {
   private val enabled = conf.workerDecommissionMigrationEnabled
-  private val fetchTimeoutMs = conf.clientFetchTimeoutMs
-  private val chunkDelayMs = conf.testWorkerDecommissionMigrationImportChunkDelay
+  private val filesPerDisk = conf.workerDecommissionMigrationFilesPerDisk
+  private val pushesPerFile = conf.workerDecommissionMigrationPushesPerFile
+  private val pushTimeoutMs = conf.pushDataTimeoutMs
+  // Fetch stream ids are never negative, so pins can't clash with them.
+  private val pinStreamIds = new AtomicLong(-1L)
 
   val releasedShuffleKeys: JSet[String] = ConcurrentHashMap.newKeySet[String]()
 
-  // Keyed by shuffle key and the target's unique id, which is also the source's.
-  private val imports = new ConcurrentHashMap[String, ImportTask]()
+  // Source side, keyed by shuffle key and unique id.
+  private val copies = new ConcurrentHashMap[String, CopyTask]()
+  // One pool per source disk, so each disk reads at most filesPerDisk files at a time.
+  private val pools = new ConcurrentHashMap[String, ExecutorService]()
 
-  private val (pool, transportContext, clientFactory)
-      : (ExecutorService, TransportContext, TransportClientFactory) =
-    if (enabled) {
-      val threads = conf.workerDecommissionMigrationImportThreads
-      val transportConf: TransportConf =
-        Utils.fromCelebornConf(conf, TransportModuleConstants.DATA_MODULE, threads)
-      val context = new TransportContext(transportConf, new BaseMessageHandler(), false)
-      (
-        ThreadUtils.newDaemonFixedThreadPool(threads, "worker-decommission-import"),
-        context,
-        context.createClientFactory())
-    } else {
-      (null, null, null)
-    }
+  // Destination side: migration id of each slot a migration reserved.
+  private val tags = new ConcurrentHashMap[String, java.lang.Long]()
+  private val reserveLock = new Object
 
-  private def taskKey(shuffleKey: String, uniqueId: String): String = s"$shuffleKey-$uniqueId"
+  private def key(shuffleKey: String, uniqueId: String): String = s"$shuffleKey-$uniqueId"
 
   def handleRelease(context: RpcCallContext, request: PbReleaseDecommissionShuffle): Unit = {
     val state = worker.workerStatusManager.getWorkerState()
@@ -101,237 +94,304 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
       PbReleaseDecommissionShuffleResponse.newBuilder().setStatus(status.getValue).build())
   }
 
-  def handleImport(context: RpcCallContext, request: PbImportPartitions): Unit = {
-    if (!enabled) {
-      context.reply(statusResponse(StatusCode.REQUEST_FAILED, Nil))
+  def handleStart(context: RpcCallContext, request: PbStartMigration): Unit = {
+    val state = worker.workerStatusManager.getWorkerState()
+    if (!enabled || state != State.InDecommission) {
+      logInfo(s"Reject migration of ${request.getShuffleKey}, enabled $enabled, state $state.")
+      context.reply(response(StatusCode.REQUEST_FAILED, Nil))
       return
     }
     val shuffleKey = request.getShuffleKey
-    val tasks = request.getPartitionsList.asScala.map { partition =>
-      val uniqueId = PbSerDeUtils.fromPbPartitionLocation(partition.getTarget).getUniqueId
+    val tasks = request.getFilesList.asScala.map { file =>
+      val target = PbSerDeUtils.fromPbPartitionLocation(file.getTarget)
       // A retry or late duplicate of a request we already have keeps the existing task.
-      val task = imports.compute(
-        taskKey(shuffleKey, uniqueId),
+      val task = copies.compute(
+        key(shuffleKey, target.getUniqueId),
         (_, existing) =>
           if (existing != null && existing.migrationId >= request.getMigrationId) {
             existing
           } else {
             if (existing != null) existing.cancelled = true
-            new ImportTask(shuffleKey, uniqueId, request, partition)
+            new CopyTask(shuffleKey, request.getMigrationId, file, target)
           })
-      if (task.submitted.compareAndSet(false, true)) pool.execute(task)
-      task
+      if (task.submitted.compareAndSet(false, true)) task.submit()
+      task.toPb
     }
-    context.reply(statusResponse(StatusCode.SUCCESS, tasks))
+    context.reply(response(StatusCode.SUCCESS, tasks))
   }
 
-  def handleGetStatus(context: RpcCallContext, request: PbGetImportStatus): Unit = {
-    val tasks = request.getUniqueIdsList.asScala.map { uniqueId =>
-      Option(imports.get(taskKey(request.getShuffleKey, uniqueId))).getOrElse(unknown(uniqueId))
+  def handleGetStatus(context: RpcCallContext, request: PbGetMigrationStatus): Unit = {
+    val statuses = request.getUniqueIdsList.asScala.map { uniqueId =>
+      Option(copies.get(key(request.getShuffleKey, uniqueId))).map(_.toPb)
+        .getOrElse(unknown(uniqueId))
     }
-    context.reply(statusResponse(StatusCode.SUCCESS, tasks))
+    context.reply(response(StatusCode.SUCCESS, statuses))
   }
 
-  def handleCancel(context: RpcCallContext, request: PbCancelImport): Unit = {
-    val tasks = request.getUniqueIdsList.asScala.map { uniqueId =>
-      val task = imports.remove(taskKey(request.getShuffleKey, uniqueId))
-      if (task == null) {
-        unknown(uniqueId)
-      } else {
-        task.cancelled = true
-        task
-      }
+  def handleCancel(context: RpcCallContext, request: PbCancelMigration): Unit = {
+    val shuffleKey = request.getShuffleKey
+    val uniqueIds =
+      if (request.getUniqueIdsCount > 0) request.getUniqueIdsList.asScala
+      else copies.values().asScala.filter(_.shuffleKey == shuffleKey).map(_.uniqueId).toSeq
+    val statuses = uniqueIds.toSeq.map { uniqueId =>
+      val removed = new AtomicReference[CopyTask]()
+      copies.computeIfPresent(
+        key(shuffleKey, uniqueId),
+        (_, task) =>
+          if (request.getMigrationId == 0 || task.migrationId == request.getMigrationId) {
+            task.cancelled = true
+            removed.set(task)
+            null
+          } else {
+            task
+          })
+      Option(removed.get()).map(_.toPb).getOrElse(unknown(uniqueId))
     }
-    context.reply(statusResponse(StatusCode.SUCCESS, tasks))
+    context.reply(response(StatusCode.SUCCESS, statuses))
   }
 
   /**
-   * Called when a replica slot is committed. If the slot was filled by an import, gives the file
-   * the source's chunk boundaries, or fails the commit if the import didn't finish.
+   * Runs a reserve that carries a migration id. Refuses unique ids this worker already holds as
+   * a slot or a file, so one worker never ends up with two copies of a partition, then tags the
+   * new slots with the migration id.
    */
-  def applyImportedLayout(
+  def reserveTagged(
+      context: RpcCallContext,
       shuffleKey: String,
-      uniqueId: String,
-      writer: PartitionDataWriter): Unit = {
-    val task = imports.get(taskKey(shuffleKey, uniqueId))
-    if (task == null) return
-    val file = writer.getDiskFileInfo
-    if (task.state != PbImportStatus.State.DONE) {
-      throw new IOException(s"Import of $shuffleKey $uniqueId is ${task.state}, not done")
-    } else if (file == null || file.isDFS) {
-      throw new IOException(s"Import of $shuffleKey $uniqueId didn't land on local disk")
-    } else if (file.getFileLength != task.offsets.get(task.offsets.size() - 1)) {
-      throw new IOException(s"Import of $shuffleKey $uniqueId wrote ${file.getFileLength} " +
-        s"bytes, expected ${task.offsets.get(task.offsets.size() - 1)}")
+      migrationId: Long,
+      locations: Seq[PartitionLocation])(reserve: => Boolean): Unit = reserveLock.synchronized {
+    val held = locations.map(_.getUniqueId).filter(holds(shuffleKey, _))
+    if (held.nonEmpty) {
+      val msg = s"Already holds ${held.mkString(",")} of $shuffleKey"
+      logWarning(s"Refuse migration $migrationId reserve. $msg.")
+      context.reply(ReserveSlotsResponse(StatusCode.RESERVE_SLOTS_FAILED, msg))
+    } else if (reserve) {
+      locations.foreach(loc => tags.put(key(shuffleKey, loc.getUniqueId), migrationId))
     }
-    file.replaceFileMeta(new ReduceFileMeta(new JArrayList(task.offsets), conf.shuffleChunkSize))
-    imports.remove(taskKey(shuffleKey, uniqueId), task)
   }
 
-  def cleanup(expiredShuffleKeys: java.util.Set[String]): Unit = {
+  /** Of the given unique ids, the ones reserved by this migration id. Untags them. */
+  def untag(shuffleKey: String, migrationId: Long, uniqueIds: JList[String]): JList[String] =
+    reserveLock.synchronized {
+      uniqueIds.asScala.filter { uniqueId =>
+        tags.remove(key(shuffleKey, uniqueId), migrationId)
+      }.asJava
+    }
+
+  /** CRC32 of a committed copy, or -1 if the slot wasn't reserved by a migration. */
+  def checksumIfTagged(shuffleKey: String, uniqueId: String, path: String): Long = {
+    if (!tags.containsKey(key(shuffleKey, uniqueId))) return -1L
+    val crc = new CRC32()
+    val buf = ByteBuffer.allocate(64 * 1024)
+    val channel = FileChannel.open(Paths.get(path), StandardOpenOption.READ)
+    try {
+      while (channel.read(buf) > 0) {
+        buf.flip()
+        crc.update(buf)
+        buf.clear()
+      }
+    } finally {
+      channel.close()
+    }
+    crc.getValue
+  }
+
+  def cleanup(expiredShuffleKeys: JSet[String]): Unit = {
     releasedShuffleKeys.removeAll(expiredShuffleKeys)
-    imports.entrySet().removeIf { entry =>
+    copies.entrySet().removeIf { entry =>
       val expired = expiredShuffleKeys.contains(entry.getValue.shuffleKey)
       if (expired) entry.getValue.cancelled = true
       expired
     }
+    expiredShuffleKeys.asScala.foreach { shuffleKey =>
+      tags.keySet().removeIf(_.startsWith(s"$shuffleKey-"))
+    }
   }
 
   def stop(): Unit = {
-    if (pool != null) {
-      pool.shutdownNow()
-      clientFactory.close()
-      transportContext.close()
+    copies.values().asScala.foreach(_.cancelled = true)
+    pools.values().asScala.foreach(_.shutdownNow())
+  }
+
+  // For tests.
+  private[worker] def copiesOf(shuffleKey: String): Int =
+    copies.values().asScala.count(_.shuffleKey == shuffleKey)
+  private[worker] def tagged(shuffleKey: String): Int =
+    tags.keySet().asScala.count(_.startsWith(s"$shuffleKey-"))
+
+  private def holds(shuffleKey: String, uniqueId: String): Boolean = {
+    worker.partitionLocationInfo.getPrimaryLocation(shuffleKey, uniqueId) != null ||
+    worker.partitionLocationInfo.getReplicaLocation(shuffleKey, uniqueId) != null ||
+    Seq(PartitionLocation.Mode.PRIMARY, PartitionLocation.Mode.REPLICA).exists { mode =>
+      worker.storageManager.getFileInfo(
+        shuffleKey,
+        PartitionLocation.getFileName(uniqueId, mode)) != null
     }
   }
 
-  private def unknown(uniqueId: String): PbImportStatus =
-    PbImportStatus.newBuilder().setUniqueId(uniqueId)
-      .setState(PbImportStatus.State.UNKNOWN).build()
+  private def unknown(uniqueId: String): PbMigrationStatus =
+    PbMigrationStatus.newBuilder().setUniqueId(uniqueId)
+      .setState(PbMigrationStatus.State.UNKNOWN).build()
 
-  private def statusResponse(
+  private def response(
       status: StatusCode,
-      entries: Seq[Any]): PbImportStatusResponse = {
-    val builder = PbImportStatusResponse.newBuilder().setStatus(status.getValue)
-    entries.foreach {
-      case task: ImportTask => builder.addImports(task.toPb)
-      case pb: PbImportStatus => builder.addImports(pb)
-    }
-    builder.build()
-  }
+      statuses: Seq[PbMigrationStatus]): PbMigrationStatusResponse =
+    PbMigrationStatusResponse.newBuilder()
+      .setStatus(status.getValue)
+      .addAllFiles(statuses.asJava)
+      .build()
 
-  private class ImportTask(
+  private class CopyTask(
       val shuffleKey: String,
-      val uniqueId: String,
-      request: PbImportPartitions,
-      partition: PbImportPartition) extends Runnable {
-    val migrationId: Long = request.getMigrationId
+      val migrationId: Long,
+      request: PbMigrationFile,
+      target: PartitionLocation) extends Runnable {
+    val uniqueId: String = target.getUniqueId
     val submitted = new AtomicBoolean(false)
-    // Chunk boundaries as received, starting at 0.
-    val offsets = new JArrayList[java.lang.Long]()
     @volatile var cancelled = false
-    @volatile var state: PbImportStatus.State = PbImportStatus.State.RUNNING
-    @volatile var bytes = 0L
+    @volatile var state: PbMigrationStatus.State = PbMigrationStatus.State.PENDING
     @volatile var error = ""
+    @volatile var checksum = 0L
+    private val ackedBytes = new AtomicLong(0L)
+    private val pushFailure = new AtomicReference[String]()
+    private var file: DiskFileInfo = _
+    // Read per copy, so a test can set them on one running worker.
+    private val pushDelayMs = conf.testWorkerDecommissionMigrationPushDelay
+    private val corruptPush = conf.testWorkerDecommissionMigrationCorruptPush
 
-    def toPb: PbImportStatus = PbImportStatus.newBuilder()
+    def toPb: PbMigrationStatus = PbMigrationStatus.newBuilder()
       .setUniqueId(uniqueId)
       .setMigrationId(migrationId)
       .setState(state)
-      .setBytes(bytes)
+      .setBytes(ackedBytes.get())
       .setError(error)
+      .setChecksum(checksum)
       .build()
 
-    override def run(): Unit = {
-      val start = System.currentTimeMillis()
-      val source = s"${request.getSourceHost}:${request.getSourceFetchPort}"
+    def submit(): Unit =
       try {
-        val writer = worker.partitionLocationInfo.getReplicaLocation(shuffleKey, uniqueId) match {
-          case working: WorkingPartition => working.getFileWriter
-          case _ => throw new IOException("no reserved replica slot")
+        worker.storageManager.getFileInfo(shuffleKey, request.getFileName) match {
+          case disk: DiskFileInfo if !disk.isDFS && disk.isReduceFileMeta =>
+            file = disk
+            pools.computeIfAbsent(
+              DeviceInfo.getMountPoint(disk.getFilePath, worker.storageManager.mountPoints),
+              _ =>
+                ThreadUtils.newDaemonFixedThreadPool(
+                  filesPerDisk,
+                  s"worker-decommission-copy-${pools.size()}")).execute(this)
+          case other =>
+            fail(s"No local reduce file ${request.getFileName}, found $other")
         }
-        pull(writer)
-        state = PbImportStatus.State.DONE
-        logInfo(s"Imported $shuffleKey $uniqueId ($bytes bytes, ${offsets.size() - 1} chunks) " +
-          s"from $source in ${System.currentTimeMillis() - start}ms.")
       } catch {
-        case NonFatal(e) =>
-          error = s"${e.getClass.getSimpleName}: ${e.getMessage}"
-          state = PbImportStatus.State.FAILED
-          logWarning(s"Failed to import $shuffleKey $uniqueId from $source.", e)
+        case NonFatal(e) => fail(s"${e.getClass.getSimpleName}: ${e.getMessage}")
       }
+
+    private def fail(msg: String): Unit = {
+      error = msg
+      state = PbMigrationStatus.State.FAILED
+      logWarning(s"Failed to copy $shuffleKey $uniqueId to ${target.hostAndPorts()}: $msg")
     }
 
-    private def pull(writer: PartitionDataWriter): Unit = {
-      val expected = partition.getChunkOffsetsList
-      if (expected.isEmpty) throw new IOException("no chunk offsets to match")
-      val client = clientFactory.createClient(request.getSourceHost, request.getSourceFetchPort)
-      val open = new TransportMessage(
-        MessageType.OPEN_STREAM,
-        PbOpenStream.newBuilder()
-          .setShuffleKey(shuffleKey)
-          .setFileName(partition.getSourceFileName)
-          .setStartIndex(0)
-          .setEndIndex(Integer.MAX_VALUE)
-          .build()
-          .toByteArray)
-      val handler = TransportMessage.fromByteBuffer(
-        client.sendRpcSync(open.toByteBuffer, fetchTimeoutMs)).getParsedPayload[PbStreamHandler]
+    override def run(): Unit = {
+      if (cancelled) return
+      state = PbMigrationStatus.State.RUNNING
+      val start = System.currentTimeMillis()
+      val pin = pinStreamIds.getAndDecrement()
+      // The sorter deletes the original once sorted and nobody reads it. The sorted file has a
+      // different layout, so skip the copy if only that one is left.
+      if (!file.addStream(pin)) {
+        fail("only a sorted copy is left")
+        return
+      }
       try {
-        // A sorted source serves a different layout, which the reader's chunk ranges can't use.
-        if (handler.getNumChunks != expected.size() - 1) {
-          throw new IOException(s"source has ${handler.getNumChunks} chunks, " +
-            s"expected ${expected.size() - 1}")
+        val offsets = file.getReduceFileMeta.getChunkOffsets.asScala.map(_.longValue()).toList
+        val expected = request.getChunkOffsetsList.asScala.map(_.longValue()).toList
+        if (file.getFileLength != request.getFileSize || offsets != expected) {
+          throw new IOException(s"layout differs from the request, file has " +
+            s"${file.getFileLength} bytes and offsets ${offsets.mkString(",")}")
         }
-        offsets.add(0L)
-        (0 until handler.getNumChunks).foreach { chunkIndex =>
-          if (cancelled) throw new IOException("cancelled")
-          val chunk = fetch(client, handler.getStreamId, chunkIndex)
-          val expectedSize = expected.get(chunkIndex + 1) - expected.get(chunkIndex)
-          if (chunk.length != expectedSize) {
-            throw new IOException(s"chunk $chunkIndex has ${chunk.length} bytes, " +
-              s"expected $expectedSize")
-          }
-          writeBatches(writer, chunk)
-          bytes += chunk.length
-          offsets.add(bytes)
-          if (chunkDelayMs > 0) Thread.sleep(chunkDelayMs)
-        }
-        if (bytes != partition.getFileSize) {
-          throw new IOException(s"pulled $bytes bytes, expected ${partition.getFileSize}")
-        }
+        push(offsets)
+        state = PbMigrationStatus.State.DONE
+        logInfo(s"Copied $shuffleKey $uniqueId (${ackedBytes.get()} bytes, " +
+          s"${offsets.size - 1} chunks) to ${target.hostAndPorts()} in " +
+          s"${System.currentTimeMillis() - start}ms.")
+      } catch {
+        case NonFatal(e) => fail(s"${e.getClass.getSimpleName}: ${e.getMessage}")
+        case e: InterruptedException => fail(s"interrupted: $e")
       } finally {
-        val end = new TransportMessage(
-          MessageType.BUFFER_STREAM_END,
-          PbBufferStreamEnd.newBuilder()
-            .setStreamType(StreamType.ChunkStream)
-            .setStreamId(handler.getStreamId)
-            .build()
-            .toByteArray)
-        client.sendRpc(end.toByteBuffer)
+        file.closeStream(pin)
       }
     }
 
-    private def fetch(client: TransportClient, streamId: Long, chunkIndex: Int): Array[Byte] = {
-      val promise = Promise[Array[Byte]]()
-      client.fetchChunk(
-        streamId,
-        chunkIndex,
-        fetchTimeoutMs,
-        new ChunkReceivedCallback {
-          override def onSuccess(index: Int, buffer: ManagedBuffer): Unit = {
-            // The buffer is released when this returns.
-            val nio = buffer.nioByteBuffer()
-            val bytes = new Array[Byte](nio.remaining())
-            nio.get(bytes)
-            promise.trySuccess(bytes)
-          }
-          override def onFailure(index: Int, e: Throwable): Unit = promise.tryFailure(e)
-        })
-      Await.result(promise.future, Duration(fetchTimeoutMs * 2, TimeUnit.MILLISECONDS))
+    // Pushes on one connection, in chunk order. The destination writes a connection's pushes
+    // in order and flushes before a push that doesn't fit its buffer, so each push closes one
+    // chunk there.
+    private def push(offsets: List[Long]): Unit = {
+      val client =
+        worker.replicateClientFactory.createClient(target.getHost, target.getReplicatePort)
+      val permits = new Semaphore(pushesPerFile)
+      val waitMs = pushTimeoutMs * 2
+      val crc = new CRC32()
+      val channel = FileChannel.open(Paths.get(file.getFilePath), StandardOpenOption.READ)
+      try {
+        offsets.sliding(2).zipWithIndex.foreach {
+          case (List(from, to), index) =>
+            if (cancelled) throw new IOException("cancelled")
+            Option(pushFailure.get()).foreach(msg => throw new IOException(msg))
+            if (pushDelayMs > 0) Thread.sleep(pushDelayMs)
+            val body = new Array[Byte]((to - from).toInt)
+            channel.position(from)
+            JavaUtils.readFully(channel, ByteBuffer.wrap(body))
+            crc.update(body)
+            if (corruptPush && index == 0)
+              body(body.length - 1) = (body(body.length - 1) ^ 1).toByte
+            if (!permits.tryAcquire(waitMs, TimeUnit.MILLISECONDS)) {
+              throw new IOException(s"no push reply in ${waitMs}ms")
+            }
+            client.pushData(
+              new PushData(
+                PartitionLocation.Mode.REPLICA.mode(),
+                shuffleKey,
+                uniqueId,
+                new NettyManagedBuffer(Unpooled.wrappedBuffer(body))),
+              pushTimeoutMs,
+              new Callback(body.length, permits))
+          case _ =>
+        }
+        if (!permits.tryAcquire(pushesPerFile, waitMs, TimeUnit.MILLISECONDS)) {
+          throw new IOException(s"no push reply in ${waitMs}ms")
+        }
+        Option(pushFailure.get()).foreach(msg => throw new IOException(msg))
+        if (ackedBytes.get() != request.getFileSize) {
+          throw new IOException(
+            s"pushed ${ackedBytes.get()} bytes, expected ${request.getFileSize}")
+        }
+        checksum = crc.getValue
+      } finally {
+        channel.close()
+      }
     }
 
-    // One write per batch, like the push path, so the destination's map id bitmap is complete.
-    private def writeBatches(writer: PartitionDataWriter, chunk: Array[Byte]): Unit = {
-      var pos = 0
-      while (pos < chunk.length) {
-        if (chunk.length - pos < 16) throw new IOException(s"partial batch header at $pos")
-        val size = Platform.getInt(chunk, Platform.BYTE_ARRAY_OFFSET + pos + 12)
-        if (size < 0 || pos + 16 + size > chunk.length) {
-          throw new IOException(s"batch of $size bytes at $pos crosses the chunk end")
-        }
-        val buf = Unpooled.wrappedBuffer(chunk, pos, 16 + size)
-        writer.incrementPendingWrites()
+    private class Callback(bytes: Int, permits: Semaphore) extends RpcResponseCallback {
+      override def onSuccess(reply: ByteBuffer): Unit = {
         try {
-          writer.write(buf)
-        } catch {
-          case e: Throwable =>
-            writer.decrementPendingWrites()
-            throw e
+          // An empty reply is SUCCESS. HARD_SPLIT means the destination didn't write it.
+          val status = if (reply.remaining() > 0) StatusCode.fromValue(reply.get()) else null
+          status match {
+            case null | StatusCode.SUCCESS | StatusCode.SOFT_SPLIT |
+                StatusCode.PUSH_DATA_SUCCESS_PRIMARY_CONGESTED |
+                StatusCode.PUSH_DATA_SUCCESS_REPLICA_CONGESTED =>
+              ackedBytes.addAndGet(bytes)
+            case other => pushFailure.compareAndSet(null, s"push returned $other")
+          }
         } finally {
-          buf.release()
+          permits.release()
         }
-        pos += 16 + size
+      }
+
+      override def onFailure(e: Throwable): Unit = {
+        pushFailure.compareAndSet(null, s"push failed: $e")
+        permits.release()
       }
     }
   }

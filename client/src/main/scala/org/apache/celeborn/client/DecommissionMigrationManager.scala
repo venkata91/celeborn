@@ -19,6 +19,7 @@ package org.apache.celeborn.client
 
 import java.util
 import java.util.concurrent.{ConcurrentHashMap, ScheduledExecutorService, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.JavaConverters._
 import scala.collection.mutable
@@ -35,9 +36,11 @@ import org.apache.celeborn.common.util.{PbSerDeUtils, ThreadUtils, Utils}
 /**
  * Moves committed partitions off decommissioning workers so their shuffles outlive the worker.
  *
- * Each app heartbeat interval it plans moves for locations still on shutting workers, asks each
- * destination to pull its files from the source, polls the pulls, and commits and swaps each
- * file as it lands. A shuffle is released on the source once nothing in it points there.
+ * Each app heartbeat interval it plans moves for locations still on shutting workers. For each
+ * one it reserves a disk-only replica slot on another worker, tagged with a migration id, and
+ * asks the source to push the file there. It polls the source, then commits the copy, checks it
+ * against the source and swaps it in. A shuffle is released on the source once nothing in it
+ * points there.
  */
 class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: LifecycleManager)
   extends Logging {
@@ -50,12 +53,15 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
       dest: WorkerInfo,
       newLoc: PartitionLocation,
       migrationId: Long) {
-    def key: MoveKey = MoveKey(shuffleId, old.getUniqueId, source.toUniqueId)
+    def key: MoveKey = MoveKey(shuffleId, old.getUniqueId)
+    def sourceKey: SourceKey = SourceKey(shuffleId, old.getUniqueId, source.toUniqueId)
   }
 
-  private case class MoveKey(shuffleId: Int, uniqueId: String, sourceId: String)
+  // At most one move per partition copy at a time, whichever worker it moves from.
+  private case class MoveKey(shuffleId: Int, uniqueId: String)
+  private case class SourceKey(shuffleId: Int, uniqueId: String, sourceId: String)
 
-  private case class Failures(attempts: Int, nextAttemptAt: Long)
+  private case class Failures(attempts: Int, nextAttemptAt: Long, tried: Set[WorkerInfo])
 
   private val askTimeout = conf.clientShuffleDecommissionMigrationAskTimeout
   private val commitTimeout = conf.clientRpcCommitFilesAskTimeout
@@ -70,14 +76,20 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
 
   // Everything below is touched only from the scheduler thread.
   private var nextMigrationId = 0L
+  private var nextDest = 0
   private val inFlight = mutable.LinkedHashMap[MoveKey, Move]()
-  private val failures = mutable.HashMap[MoveKey, Failures]()
-  private val givenUp = mutable.HashSet[MoveKey]()
+  private val failures = mutable.HashMap[SourceKey, Failures]()
+  private val givenUp = mutable.HashSet[SourceKey]()
   // Shutting workers that accept releases, and ones that refuse, like graceful shutdown.
   private val accepted = mutable.HashSet[WorkerInfo]()
   private val rejected = mutable.HashSet[WorkerInfo]()
   // Shuffles the source worker no longer waits for, keyed by worker and shuffle id.
   private val released = mutable.HashSet[(String, Int)]()
+
+  // For tests.
+  private[celeborn] val refusedSwaps = new AtomicInteger()
+  private[celeborn] val cancelledMoves = new AtomicInteger()
+  private[celeborn] val gaveUpMoves = new AtomicInteger()
 
   def start(): Unit = {
     scheduler.scheduleWithFixedDelay(
@@ -110,11 +122,16 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
     accepted --= accepted.filterNot(shutting.contains)
     rejected --= rejected.filterNot(shutting.contains)
 
-    // Stop work the source no longer needs: it came back, or the shuffle is gone.
+    // Stop work nobody needs: the source came back, or the shuffle is gone or failed.
     val (stale, live) = inFlight.values.toSeq.partition { m =>
       !shutting.contains(m.source) || !shuffleAlive(m.shuffleId)
     }
+    if (stale.nonEmpty) {
+      logInfo(s"Cancel ${stale.size} moves whose source is back or whose shuffle is gone " +
+        s"or invalid: ${stale.map(m => s"${m.shuffleId}-${m.old.getUniqueId}").mkString(",")}.")
+    }
     abort(stale, countFailure = false)
+    cancelledMoves.addAndGet(stale.size)
     poll(live)
 
     val shuffleIds = lifecycleManager.registeredShuffle.asScala.toSeq.sorted.reverse
@@ -128,7 +145,8 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
                 plan(source, shuffleId)
                 maybeRelease(source, shuffleId)
               } else {
-                // The app unregistered it, so no new reader needs it and nothing has to move.
+                // Unregistered, or marked failed after a fetch failure. Either way no new reader
+                // needs it, so nothing has to move.
                 releaseShuffle(source, shuffleId)
               }
           }
@@ -137,9 +155,12 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
     }
   }
 
-  private def shuffleAlive(shuffleId: Int): Boolean =
+  private def registered(shuffleId: Int): Boolean =
     lifecycleManager.registeredShuffle.contains(shuffleId) &&
       !lifecycleManager.getUnregisterShuffleTime().containsKey(shuffleId)
+
+  private def shuffleAlive(shuffleId: Int): Boolean =
+    registered(shuffleId) && lifecycleManager.withShuffleIdLock(shuffleId)(valid => valid)
 
   // Shutting workers come from the heartbeat without endpoints, the shuffle snapshots have them.
   private def endpointOf(worker: WorkerInfo): Option[WorkerInfo] =
@@ -167,8 +188,8 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
 
     val now = System.currentTimeMillis()
     val todo = locationsOn(groups, source).filter { case (_, old, _) =>
-      val key = MoveKey(shuffleId, old.getUniqueId, source.toUniqueId)
-      !inFlight.contains(key) && !givenUp.contains(key) &&
+      val key = SourceKey(shuffleId, old.getUniqueId, source.toUniqueId)
+      !inFlight.contains(MoveKey(shuffleId, old.getUniqueId)) && !givenUp.contains(key) &&
       failures.get(key).forall(_.nextAttemptAt <= now)
     }
     if (todo.isEmpty) return
@@ -176,24 +197,26 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
     val candidates = allocated.values().asScala.map(_.workerInfo).filter { w =>
       w != source && w.endpoint != null && lifecycleManager.workerStatusTracker.workerAvailable(w)
     }.toIndexedSeq
-    var next = 0
+    nextMigrationId += 1
+    val migrationId = nextMigrationId
     val moves = todo.flatMap { case (partitionId, old, other) =>
       val info = old.getStorageInfo
-      // Another source of the same partition may be moving at the same time.
-      val busy = inFlight.values.filter(m =>
-        m.shuffleId == shuffleId && m.old.getUniqueId == old.getUniqueId).map(_.dest).toSet
-      val choices = candidates.filter(c =>
-        (other == null || c != other.getWorker) && !busy.contains(c))
+      val key = SourceKey(shuffleId, old.getUniqueId, source.toUniqueId)
+      // Never put a second copy of the partition on a worker that holds one.
+      val allowed = candidates.filter(c => other == null || c != other.getWorker)
+      // Prefer a worker this partition hasn't failed on yet.
+      val tried = failures.get(key).map(_.tried).getOrElse(Set.empty)
+      val choices = Some(allowed.filterNot(tried.contains)).filter(_.nonEmpty).getOrElse(allowed)
       if (info == null || info.getChunkOffsets == null || info.getChunkOffsets.isEmpty) {
         logWarning(s"Can't move ${old.getUniqueId} of shuffle $shuffleId off " +
           s"${source.readableAddress()}, it has no chunk offsets to match.")
-        givenUp += MoveKey(shuffleId, old.getUniqueId, source.toUniqueId)
+        givenUp += key
         None
       } else if (choices.isEmpty) {
         None
       } else {
-        val dest = choices(next % choices.size)
-        next += 1
+        val dest = choices(nextDest % choices.size)
+        nextDest += 1
         val newLoc = new PartitionLocation(
           old.getId,
           old.getEpoch,
@@ -203,69 +226,83 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
           dest.fetchPort,
           dest.replicatePort,
           PartitionLocation.Mode.REPLICA)
-        Some(Move(shuffleId, partitionId, source, old, dest, newLoc, 0L))
+        // Disk only. A memory file would get its own chunk layout.
+        newLoc.setStorageInfo(
+          new StorageInfo("", StorageInfo.Type.MEMORY, StorageInfo.LOCAL_DISK_MASK))
+        Some(Move(shuffleId, partitionId, source, old, dest, newLoc, migrationId))
       }
     }
     if (moves.isEmpty) return
 
-    val failedReserve = lifecycleManager.reserveSlots(shuffleId, slotsOf(moves)).asScala.toSet
+    val failedReserve =
+      lifecycleManager.reserveSlots(shuffleId, slotsOf(moves), migrationId = migrationId)
+        .asScala.toSet
     val (unreserved, reserved) = moves.partition(m => failedReserve.contains(m.dest))
-    unreserved.foreach(m => recordFailure(m.key))
-    reserved.groupBy(_.dest).foreach { case (dest, unnumbered) =>
-      // The destination tags every pull in one request with the request's id.
-      nextMigrationId += 1
-      val destMoves = unnumbered.map(_.copy(migrationId = nextMigrationId))
-      val request = PbImportPartitions.newBuilder()
-        .setMigrationId(nextMigrationId)
-        .setShuffleKey(Utils.makeShuffleKey(appUniqueId, shuffleId))
-        .setSourceHost(source.host)
-        .setSourceFetchPort(source.fetchPort)
-      destMoves.foreach { m =>
-        val info = m.old.getStorageInfo
-        request.addPartitions(PbImportPartition.newBuilder()
-          .setSourceFileName(m.old.getFileName)
-          .setTarget(PbSerDeUtils.toPbPartitionLocation(m.newLoc))
-          .setFileSize(info.getFileSize)
-          .addAllChunkOffsets(info.getChunkOffsets))
-      }
-      destMoves.foreach(m => inFlight.put(m.key, m))
-      if (askImport(dest, request.build()).isEmpty) {
-        abort(destMoves, countFailure = true)
-      } else {
-        logInfo(s"Asked ${dest.readableAddress()} to pull ${destMoves.size} locations of " +
-          s"shuffle $shuffleId from ${source.readableAddress()}.")
-      }
+    unreserved.foreach(m => recordFailure(m))
+    if (reserved.isEmpty) return
+
+    val request = PbStartMigration.newBuilder()
+      .setMigrationId(migrationId)
+      .setShuffleKey(Utils.makeShuffleKey(appUniqueId, shuffleId))
+    reserved.foreach { m =>
+      val info = m.old.getStorageInfo
+      request.addFiles(PbMigrationFile.newBuilder()
+        .setFileName(m.old.getFileName)
+        .setTarget(PbSerDeUtils.toPbPartitionLocation(m.newLoc))
+        .setFileSize(info.getFileSize)
+        .addAllChunkOffsets(info.getChunkOffsets))
+    }
+    reserved.foreach(m => inFlight.put(m.key, m))
+    ask(source, request.build()) match {
+      case None => abort(reserved, countFailure = true)
+      case Some(statuses) =>
+        val byId = statuses.map(s => s.getUniqueId -> s).toMap
+        // The source keeps a newer move of the same file and refuses an older one.
+        val refused = reserved.filterNot(m =>
+          byId.get(m.newLoc.getUniqueId).exists(_.getMigrationId == migrationId))
+        abort(refused, countFailure = true)
+        logInfo(s"Asked ${source.readableAddress()} to copy ${reserved.size - refused.size} " +
+          s"locations of shuffle $shuffleId, migration $migrationId, to " +
+          s"${reserved.map(_.dest.readableAddress()).distinct.mkString(", ")}.")
     }
   }
 
   private def poll(moves: Seq[Move]): Unit = {
-    moves.groupBy(m => (m.dest, m.shuffleId)).foreach { case ((dest, shuffleId), destMoves) =>
-      val request = PbGetImportStatus.newBuilder()
+    moves.groupBy(m => (m.source, m.shuffleId)).foreach { case ((source, shuffleId), group) =>
+      val request = PbGetMigrationStatus.newBuilder()
         .setShuffleKey(Utils.makeShuffleKey(appUniqueId, shuffleId))
-        .addAllUniqueIds(destMoves.map(_.newLoc.getUniqueId).asJava)
+        .addAllUniqueIds(group.map(_.newLoc.getUniqueId).asJava)
         .build()
-      askStatus(dest, request) match {
-        case None => abort(destMoves, countFailure = true)
+      ask(source, request) match {
+        case None => abort(group, countFailure = true)
         case Some(statuses) =>
           val byId = statuses.map(s => s.getUniqueId -> s).toMap
-          val (done, rest) = destMoves.partition(m =>
-            byId.get(m.newLoc.getUniqueId).exists(s =>
-              s.getState == PbImportStatus.State.DONE && s.getMigrationId == m.migrationId))
-          val failed = rest.filterNot(m =>
-            byId.get(m.newLoc.getUniqueId).exists(s =>
-              s.getState == PbImportStatus.State.RUNNING && s.getMigrationId == m.migrationId))
+          def stateOf(m: Move): Option[PbMigrationStatus] =
+            byId.get(m.newLoc.getUniqueId).filter(_.getMigrationId == m.migrationId)
+          val done = group.flatMap(m =>
+            stateOf(m).filter(_.getState == PbMigrationStatus.State.DONE).map(s =>
+              (m, s.getChecksum)))
+          val failed = group.filter(m =>
+            !stateOf(m).exists(s =>
+              s.getState == PbMigrationStatus.State.DONE ||
+                s.getState == PbMigrationStatus.State.RUNNING ||
+                s.getState == PbMigrationStatus.State.PENDING))
           failed.foreach { m =>
-            logWarning(s"Pull of ${m.old.getUniqueId} of shuffle $shuffleId to " +
-              s"${dest.readableAddress()} failed: ${byId.get(m.newLoc.getUniqueId)
-                .map(s => s"${s.getState} ${s.getError}").getOrElse("no status")}.")
+            logWarning(s"Copy of ${m.old.getUniqueId} of shuffle $shuffleId from " +
+              s"${source.readableAddress()} to ${m.dest.readableAddress()} failed: " +
+              byId.get(m.newLoc.getUniqueId).map(s => s"${s.getState} ${s.getError}")
+                .getOrElse("no status"))
           }
           abort(failed, countFailure = true)
-          if (done.nonEmpty) commitAndSwap(dest, shuffleId, done)
+          done.groupBy(_._1.dest).foreach { case (dest, copied) =>
+            commitAndSwap(dest, shuffleId, copied)
+          }
       }
     }
   }
 
-  private def commitAndSwap(dest: WorkerInfo, shuffleId: Int, moves: Seq[Move]): Unit = {
+  private def commitAndSwap(dest: WorkerInfo, shuffleId: Int, copied: Seq[(Move, Long)]): Unit = {
+    val moves = copied.map(_._1)
     val handler = lifecycleManager.commitManager.getCommitHandler(shuffleId)
     val commit = CommitFiles(
       appUniqueId,
@@ -274,24 +311,35 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
       moves.map(_.newLoc.getUniqueId).asJava,
       lifecycleManager.commitManager.getMapperAttempts(shuffleId),
       handler.nextCommitEpoch())
-    val committed =
+    val verified =
       try {
         val res = dest.endpoint.askSync[CommitFilesResponse](commit, commitTimeout)
         val ok = res.committedReplicaIds.asScala.toSet
-        moves.filter(m => ok.contains(m.newLoc.getUniqueId)).flatMap { m =>
-          val got = res.committedReplicaStorageInfos.get(m.newLoc.getUniqueId)
-          val want = m.old.getStorageInfo
-          // Readers of skewed partitions split them by chunk, so every copy needs the same chunks.
-          if (got != null && got.getFileSize == want.getFileSize &&
-            got.getChunkOffsets == want.getChunkOffsets) {
-            m.newLoc.setStorageInfo(got)
-            Some(m)
-          } else {
-            logWarning(s"Copy of ${m.old.getUniqueId} of shuffle $shuffleId on " +
-              s"${dest.readableAddress()} doesn't match the source: ${describe(got)} vs " +
-              s"${describe(want)}.")
-            None
-          }
+        copied.filter { case (m, _) => ok.contains(m.newLoc.getUniqueId) }.flatMap {
+          case (m, sourceChecksum) =>
+            val got = res.committedReplicaStorageInfos.get(m.newLoc.getUniqueId)
+            val want = m.old.getStorageInfo
+            // Readers of skewed partitions split them by chunk, so every copy needs the same
+            // chunks. The checksum catches bytes that changed on the way.
+            val mismatch =
+              if (got == null) Some("no storage info")
+              else if (got.getType != StorageInfo.Type.HDD && got.getType != StorageInfo.Type.SSD)
+                Some(s"type ${got.getType}")
+              else if (got.getFileSize != want.getFileSize || got.getChunkOffsets != want.getChunkOffsets)
+                Some(s"${describe(got)} vs ${describe(want)}")
+              else if (got.getChecksum < 0 || got.getChecksum != sourceChecksum)
+                Some(s"checksum ${got.getChecksum} vs $sourceChecksum")
+              else None
+            mismatch match {
+              case Some(why) =>
+                refusedSwaps.incrementAndGet()
+                logWarning(s"Refuse swap of ${m.old.getUniqueId} of shuffle $shuffleId, the " +
+                  s"copy on ${dest.readableAddress()} doesn't match the source: $why.")
+                None
+              case None =>
+                m.newLoc.setStorageInfo(got)
+                Some(m)
+            }
         }
       } catch {
         case NonFatal(e) =>
@@ -299,16 +347,25 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
           Nil
       }
 
-    val swapped = committed.filter(swap(handler.getReducerFileGroups(shuffleId), _))
+    // The fetch failure handler marks a shuffle invalid under the same lock, so a swap never
+    // lands in a shuffle that's being recomputed.
+    val (swapped, version) = lifecycleManager.withShuffleIdLock(shuffleId) { valid =>
+      if (valid && registered(shuffleId)) {
+        val s = verified.filter(swap(handler.getReducerFileGroups(shuffleId), _))
+        (s, if (s.nonEmpty) handler.bumpFileGroupVersion(shuffleId) else 0L)
+      } else {
+        (Nil, 0L)
+      }
+    }
     abort(moves.filterNot(swapped.contains), countFailure = true)
     swapped.foreach { m =>
       inFlight.remove(m.key)
-      failures.remove(m.key)
+      failures.remove(m.sourceKey)
     }
     if (swapped.nonEmpty) {
-      val version = handler.bumpFileGroupVersion(shuffleId)
+      // Readers ask again on PARTITION_MOVED, so drop replies built before the swap before the
+      // source is released.
       handler.invalidateReducerFileGroupCache(shuffleId)
-      lifecycleManager.invalidatedBroadcastGetReducerFileGroupResponse(shuffleId)
       logInfo(s"Moved ${swapped.size} locations of shuffle $shuffleId to " +
         s"${dest.readableAddress()}, file group version $version.")
     }
@@ -323,6 +380,7 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
     val entry = current.find(l => l == m.old || (l.hasPeer && l.getPeer == m.old))
     entry.exists { loc =>
       val other = if (loc == m.old) loc.getPeer else loc
+      // The copy's worker only saw the first map id of each push, so take the source's bitmap.
       val bitmap = Option(m.old.getMapIdBitMapIfPresent)
         .orElse(Option(other).flatMap(o => Option(o.getMapIdBitMapIfPresent)))
       bitmap.foreach(m.newLoc.setMapIdBitMap)
@@ -343,7 +401,7 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
   private def maybeRelease(source: WorkerInfo, shuffleId: Int): Unit = {
     if (!lifecycleManager.commitManager.isStageEnd(shuffleId)) return
     val sourceId = source.toUniqueId
-    val busy = inFlight.keys.exists(k => k.shuffleId == shuffleId && k.sourceId == sourceId) ||
+    val busy = inFlight.values.exists(m => m.shuffleId == shuffleId && m.source == source) ||
       givenUp.exists(k => k.shuffleId == shuffleId && k.sourceId == sourceId)
     val groups = lifecycleManager.commitManager.getCommitHandler(shuffleId)
       .getReducerFileGroups(shuffleId)
@@ -358,37 +416,42 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
     }
   }
 
-  // Cancels the pulls and drops their slots. With countFailure, the next try waits for the backoff.
+  // Cancels the copies on the source and drops the tagged slots on the destination. With
+  // countFailure, the next try waits for the backoff and prefers another destination.
   private def abort(moves: Seq[Move], countFailure: Boolean): Unit = {
     if (moves.isEmpty) return
-    moves.groupBy(m => (m.dest, m.shuffleId)).foreach { case ((dest, shuffleId), destMoves) =>
-      val cancel = PbCancelImport.newBuilder()
-        .setShuffleKey(Utils.makeShuffleKey(appUniqueId, shuffleId))
-        .addAllUniqueIds(destMoves.map(_.newLoc.getUniqueId).asJava)
-        .build()
-      try {
-        dest.endpoint.askSync[PbImportStatusResponse](cancel, askTimeout)
-      } catch {
-        case NonFatal(e) =>
-          logWarning(s"Cancel of pulls on ${dest.readableAddress()} failed.", e)
-      }
-      lifecycleManager.destroySlotsWithRetry(shuffleId, slotsOf(destMoves))
+    moves.groupBy(m => (m.source, m.shuffleId, m.migrationId)).foreach {
+      case ((source, shuffleId, migrationId), group) =>
+        val cancel = PbCancelMigration.newBuilder()
+          .setShuffleKey(Utils.makeShuffleKey(appUniqueId, shuffleId))
+          .setMigrationId(migrationId)
+          .addAllUniqueIds(group.map(_.newLoc.getUniqueId).asJava)
+          .build()
+        ask(source, cancel)
+    }
+    moves.groupBy(m => (m.shuffleId, m.migrationId)).foreach {
+      case ((shuffleId, migrationId), group) =>
+        lifecycleManager.destroySlotsWithRetry(shuffleId, slotsOf(group), migrationId)
     }
     moves.foreach { m =>
       inFlight.remove(m.key)
-      if (countFailure) recordFailure(m.key)
+      if (countFailure) recordFailure(m)
     }
   }
 
-  private def recordFailure(key: MoveKey): Unit = {
-    val attempts = failures.get(key).map(_.attempts).getOrElse(0) + 1
+  private def recordFailure(m: Move): Unit = {
+    val key = m.sourceKey
+    val previous = failures.get(key)
+    val attempts = previous.map(_.attempts).getOrElse(0) + 1
     if (attempts >= maxAttempts) {
       logWarning(s"Giving up moving ${key.uniqueId} of shuffle ${key.shuffleId} off " +
         s"${key.sourceId} after $attempts attempts.")
       failures.remove(key)
       givenUp += key
+      gaveUpMoves.incrementAndGet()
     } else {
-      failures.put(key, Failures(attempts, System.currentTimeMillis() + retryBackoffMs))
+      val tried = previous.map(_.tried).getOrElse(Set.empty) + m.dest
+      failures.put(key, Failures(attempts, System.currentTimeMillis() + retryBackoffMs, tried))
     }
   }
 
@@ -410,36 +473,25 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
     }
   }
 
-  private def askImport(
-      dest: WorkerInfo,
-      request: PbImportPartitions): Option[Seq[PbImportStatus]] =
-    askDest(dest, request)
-
-  private def askStatus(
-      dest: WorkerInfo,
-      request: PbGetImportStatus): Option[Seq[PbImportStatus]] =
-    askDest(dest, request)
-
-  private def askDest(dest: WorkerInfo, request: AnyRef): Option[Seq[PbImportStatus]] = {
+  private def ask(source: WorkerInfo, request: AnyRef): Option[Seq[PbMigrationStatus]] = {
     try {
-      val res = dest.endpoint.askSync[PbImportStatusResponse](request, askTimeout)
+      val res = source.endpoint.askSync[PbMigrationStatusResponse](request, askTimeout)
       if (res.getStatus == StatusCode.SUCCESS.getValue) {
-        Some(res.getImportsList.asScala.toSeq)
+        Some(res.getFilesList.asScala.toSeq)
       } else {
-        logWarning(s"${dest.readableAddress()} refused ${request.getClass.getSimpleName}, " +
-          "is migration enabled there?")
+        logWarning(s"${source.readableAddress()} refused ${request.getClass.getSimpleName}, " +
+          "is it still decommissioning with migration enabled?")
         None
       }
     } catch {
       case NonFatal(e) =>
-        logWarning(s"${request.getClass.getSimpleName} to ${dest.readableAddress()} failed.", e)
+        logWarning(s"${request.getClass.getSimpleName} to ${source.readableAddress()} failed.", e)
         None
     }
   }
 
   private def describe(info: StorageInfo): String =
-    if (info == null) "no storage info"
-    else s"${info.getFileSize} bytes, chunk offsets ${info.getChunkOffsets}"
+    s"${info.getFileSize} bytes, chunk offsets ${info.getChunkOffsets}"
 
   // (partition id, location on the worker, its other copy or null), skipping DFS files since
   // readers get those straight from DFS.

@@ -23,6 +23,8 @@ import java.util
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.Consumer
 
+import scala.collection.JavaConverters._
+
 import com.google.common.base.Throwables
 import com.google.protobuf.GeneratedMessageV3
 import io.netty.util.concurrent.{Future, GenericFutureListener}
@@ -348,6 +350,7 @@ class FetchHandler(
               streamId,
               meta.getNumChunks)
         }
+      chunkStreamManager.streamActive(streamId, client.getChannel, false)
       workerSource.incCounter(WorkerSource.OPEN_STREAM_SUCCESS_COUNT)
       PbStreamHandlerOpt.newBuilder().setStreamHandler(streamHandler)
         .setStatus(StatusCode.SUCCESS.getValue)
@@ -574,6 +577,15 @@ class FetchHandler(
       client.getChannel.writeAndFlush(new ChunkFetchFailure(streamChunkSlice, message))
       return
     }
+    if (!streamState.started && movedShuffleKeys.contains(streamState.shuffleKey)) {
+      // Nothing was read from this stream yet, so the reader can still go to the copy. Keep the
+      // stream so the reader's other chunk requests get the same answer until it ends it.
+      client.getChannel.writeAndFlush(new ChunkFetchFailure(
+        streamChunkSlice,
+        s"${StatusCode.PARTITION_MOVED.name()}: ${streamState.shuffleKey} " +
+          s"${streamState.fileName} moved off this decommissioning worker"))
+      return
+    }
     val storageMetrics = streamState.buffers match {
       case _: FileChunkBuffers => (
           WorkerSource.FETCH_LOCAL_CHUNK_TIME,
@@ -599,6 +611,7 @@ class FetchHandler(
     }
 
     workerSource.recordAppActiveConnection(client, streamState.shuffleKey)
+    chunkStreamManager.streamActive(streamChunkSlice.streamId, client.getChannel, true)
 
     val reqStr = req.toString
     workerSource.startTimer(storageMetrics._1, reqStr)
@@ -664,6 +677,17 @@ class FetchHandler(
 
   override def exceptionCaught(cause: Throwable, client: TransportClient): Unit = {
     logWarning(s"exception caught ${client.getSocketAddress}", cause)
+  }
+
+  /** Ends chunk streams whose channel closed, like a stream end from the client. */
+  def dropClosedStreams(): Unit = {
+    chunkStreamManager.closedStreams().asScala.foreach { streamId =>
+      val state = chunkStreamManager.removeStreamState(streamId)
+      if (state != null) {
+        Option(storageManager.getFileInfo(state.shuffleKey, state.fileName))
+          .foreach(_.closeStream(streamId))
+      }
+    }
   }
 
   def cleanupExpiredShuffleKey(expiredShuffleKeys: util.HashSet[String]): Unit = {

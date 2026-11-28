@@ -21,6 +21,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.util.{Collections, IdentityHashMap}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.function.Consumer
 
 import scala.collection.JavaConverters._
 
@@ -37,7 +38,7 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.protocol.PartitionLocation
 import org.apache.celeborn.common.protocol.PbWorkerStatus.State
-import org.apache.celeborn.common.util.{CelebornExitKind, ThreadUtils}
+import org.apache.celeborn.common.util.{CelebornExitKind, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
 import org.apache.celeborn.service.deploy.worker.Worker
 
@@ -90,10 +91,11 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
       // something.
       CelebornConf.WORKER_FLUSHER_BUFFER_SIZE.key -> "4k",
       CelebornConf.SHUFFLE_CHUNK_SIZE.key -> "4k",
-      // Every copy takes at least this long, longer than the slow test's askTimeout.
-      CelebornConf.TEST_WORKER_DECOMMISSION_MIGRATION_IMPORT_CHUNK_DELAY.key -> "500ms")
-    // Each test retires one worker, and the replicated case still needs three after that.
-    val (master, _) = setupMiniClusterWithRandomPorts(workerConf = workerConf, workerNum = 6)
+      // A source waits this long before each chunk it pushes. Files written by both mappers have
+      // at least two chunks, so their copies outlast the slow test's askTimeout.
+      CelebornConf.TEST_WORKER_DECOMMISSION_MIGRATION_PUSH_DELAY.key -> "200ms")
+    // Each test retires one worker, and the last one still needs a destination.
+    val (master, _) = setupMiniClusterWithRandomPorts(workerConf = workerConf, workerNum = 7)
     masterPort = master.conf.masterPort
   }
 
@@ -108,16 +110,20 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
       groups: java.util.Map[Integer, java.util.Set[PartitionLocation]]): Seq[PartitionLocation] =
     groups.values().asScala.flatMap(_.asScala).flatMap(l => Seq(l) ++ Option(l.getPeer)).toSeq
 
-  /**
-   * Runs a two-mapper shuffle and decommissions the worker holding the most slots, either after
-   * the stage ends or between the two mappers, then reads every partition back.
-   */
-  private def runDecommission(
-      app: String,
+  // Unique id and worker of every copy.
+  private def placement(
+      groups: java.util.Map[Integer, java.util.Set[PartitionLocation]]): Set[(String, String)] =
+    locationsWithPeers(groups).map(l => (l.getUniqueId, l.getWorker.toUniqueId)).toSet
+
+  private def liveWorkers: Seq[Worker] =
+    workerInfos.keys.filter(_.workerStatusManager.getWorkerState() == State.Normal).toSeq
+
+  /** A LifecycleManager and a client that write and read one two-mapper shuffle. */
+  private class TestApp(
+      val name: String,
       replicate: Boolean,
-      midStage: Boolean,
-      extraClientConf: Map[String, String] = Map.empty): Unit = {
-    val clientConf = new CelebornConf()
+      extraClientConf: Map[String, String] = Map.empty) {
+    private val clientConf = new CelebornConf()
       .set(CelebornConf.MASTER_ENDPOINTS.key, s"localhost:$masterPort")
       .set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED.key, replicate.toString)
       .set(CelebornConf.CLIENT_PUSH_BUFFER_MAX_SIZE.key, "256K")
@@ -127,17 +133,23 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
       // The payloads repeat, so compressed batches stay under one 4k chunk.
       .set(CelebornConf.SHUFFLE_COMPRESSION_CODEC.key, "none")
     extraClientConf.foreach { case (k, v) => clientConf.set(k, v) }
-    val lifecycleManager = new LifecycleManager(app, clientConf)
-    val shuffleClient = new ShuffleClientImpl(app, clientConf, UserIdentifier("mock", "mock"))
+    val lifecycleManager = new LifecycleManager(name, clientConf)
+    val shuffleClient = new ShuffleClientImpl(name, clientConf, UserIdentifier("mock", "mock"))
     shuffleClient.setupLifecycleManagerRef(lifecycleManager.self)
-    val metricsCallback = new MetricsCallback {
+    private val metricsCallback = new MetricsCallback {
       override def incBytesRead(bytesRead: Long): Unit = {}
       override def incReadTime(time: Long): Unit = {}
     }
-    def push(mapId: Int): Unit = (0 until numPartitions).foreach { partitionId =>
+
+    def migrations = lifecycleManager.decommissionMigrationManager.get
+
+    def shuffleKey(shuffleId: Int): String =
+      Utils.makeShuffleKey(lifecycleManager.appUniqueId, shuffleId)
+
+    def push(shuffleId: Int, mapId: Int): Unit = (0 until numPartitions).foreach { partitionId =>
       val bytes = payload(mapId, partitionId).getBytes(StandardCharsets.UTF_8)
       shuffleClient.pushData(
-        1,
+        shuffleId,
         mapId,
         0,
         partitionId,
@@ -148,16 +160,75 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
         numPartitions)
     }
 
-    try {
-      push(0)
-      val allocated = lifecycleManager.workerSnapshots(1)
+    /** The live worker holding the most slots of the shuffle. */
+    def victim(shuffleId: Int): Worker = {
+      val allocated = lifecycleManager.workerSnapshots(shuffleId)
       def slotsOn(worker: Worker): Int = Option(allocated.get(worker.workerInfo.toUniqueId))
         .map(i => i.getPrimaryPartitions().size + i.getReplicaPartitions().size).getOrElse(0)
-      val victim = workerInfos.keys
-        .filter(_.workerStatusManager.getWorkerState() == State.Normal)
-        .maxBy(slotsOn)
-      val victimId = victim.workerInfo.toUniqueId
+      val victim = liveWorkers.maxBy(slotsOn)
       assert(slotsOn(victim) > 0)
+      victim
+    }
+
+    def endStage(shuffleId: Int): Unit = {
+      (0 until numMappers).foreach(mapId =>
+        shuffleClient.mapperEnd(shuffleId, mapId, 0, numMappers, numPartitions))
+      eventually(timeout(30.seconds), interval(200.millis)) {
+        assert(lifecycleManager.commitManager.isStageEnd(shuffleId))
+      }
+    }
+
+    def handler(shuffleId: Int) = lifecycleManager.commitManager.getCommitHandler(shuffleId)
+
+    def groups(shuffleId: Int): java.util.Map[Integer, java.util.Set[PartitionLocation]] =
+      handler(shuffleId).getReducerFileGroups(shuffleId)
+
+    def readAndCheck(shuffleId: Int): Unit = (0 until numPartitions).foreach { partitionId =>
+      val in = shuffleClient.readPartition(
+        shuffleId,
+        partitionId,
+        0,
+        0,
+        0,
+        Int.MaxValue,
+        metricsCallback)
+      val out = new ByteArrayOutputStream()
+      try IOUtils.copy(in, out)
+      finally in.close()
+      val read = new String(out.toByteArray, StandardCharsets.UTF_8)
+      val expected = (0 until numMappers).map(payload(_, partitionId))
+      assert(read.length == expected.map(_.length).sum, s"partition $partitionId")
+      expected.foreach(e => assert(read.contains(e), s"partition $partitionId"))
+    }
+
+    def close(): Unit = {
+      shuffleClient.shutdown()
+      lifecycleManager.stop()
+    }
+  }
+
+  private def retire(victim: Worker, exited: CountDownLatch): Unit = {
+    // Without migration the worker waits for the shuffle to expire or forceExitTimeout (10min).
+    assert(exited.await(2, TimeUnit.MINUTES), "decommission should finish")
+    assert(victim.workerStatusManager.getWorkerState() == State.Exit)
+    victim.stop(CelebornExitKind.EXIT_IMMEDIATELY)
+    victim.rpcEnv.shutdown()
+  }
+
+  /**
+   * Runs a two-mapper shuffle and decommissions the worker holding the most slots, either after
+   * the stage ends or between the two mappers, then reads every partition back.
+   */
+  private def runDecommission(
+      name: String,
+      replicate: Boolean,
+      midStage: Boolean,
+      extraClientConf: Map[String, String] = Map.empty): Unit = {
+    val app = new TestApp(name, replicate, extraClientConf)
+    try {
+      app.push(1, 0)
+      val victim = app.victim(1)
+      val victimId = victim.workerInfo.toUniqueId
 
       var exited: CountDownLatch = null
       var start = 0L
@@ -170,16 +241,13 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
         startDecommission()
         // Mapper 1 then gets HARD_SPLIT from the victim and revives onto other workers.
         eventually(timeout(30.seconds), interval(200.millis)) {
-          assert(lifecycleManager.workerStatusTracker.shuttingWorkers.contains(victim.workerInfo))
+          assert(app.lifecycleManager.workerStatusTracker.shuttingWorkers.contains(
+            victim.workerInfo))
         }
       }
-      push(1)
-      (0 until numMappers).foreach(mapId =>
-        shuffleClient.mapperEnd(1, mapId, 0, numMappers, numPartitions))
-      eventually(timeout(30.seconds), interval(200.millis)) {
-        assert(lifecycleManager.commitManager.isStageEnd(1))
-      }
-      val groups = lifecycleManager.commitManager.getCommitHandler(1).getReducerFileGroups(1)
+      app.push(1, 1)
+      app.endStage(1)
+      val groups = app.groups(1)
       val victimIds =
         if (midStage) {
           Set.empty[String]
@@ -197,12 +265,8 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
         startDecommission()
       }
 
-      // Without migration the worker waits for the shuffle to expire or forceExitTimeout (10min).
-      assert(exited.await(2, TimeUnit.MINUTES), "decommission should finish once data moved")
+      retire(victim, exited)
       val decommissionMs = System.currentTimeMillis() - start
-      assert(victim.workerStatusManager.getWorkerState() == State.Exit)
-      victim.stop(CelebornExitKind.EXIT_IMMEDIATELY)
-      victim.rpcEnv.shutdown()
 
       val after = locationsWithPeers(groups)
       assert(after.forall(_.getWorker.toUniqueId != victimId))
@@ -215,8 +279,9 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
         assert(after.exists(_.getMode == PartitionLocation.Mode.REPLICA))
       }
 
-      // A copy is on a worker that didn't hold that unique id before, and it must have the same
-      // chunk boundaries as the victim's file, since skewed reads split partitions by chunk.
+      // A copy is on a worker that didn't hold that unique id before. The source pushed it one
+      // chunk per push, so it must have the victim's chunk boundaries, since skewed reads split
+      // partitions by chunk.
       val copies = after.filterNot(l =>
         layoutBefore.contains((l.getUniqueId, l.getWorker.toUniqueId)))
       assert(copies.nonEmpty)
@@ -224,6 +289,7 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
         val source = layoutBefore((copy.getUniqueId, victimId))
         assert(copy.getStorageInfo.getFileSize == source._1, copy)
         assert(copy.getStorageInfo.getChunkOffsets == source._2, copy)
+        assert(copy.getStorageInfo.getChecksum >= 0, copy)
       }
       // Mid-stage, the victim's files only hold mapper 0's one batch, so they have one chunk.
       if (!midStage) {
@@ -232,21 +298,11 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
           "at least one moved file should have more than one chunk")
       }
 
-      (0 until numPartitions).foreach { partitionId =>
-        val in = shuffleClient.readPartition(1, partitionId, 0, 0, 0, Int.MaxValue, metricsCallback)
-        val out = new ByteArrayOutputStream()
-        try IOUtils.copy(in, out)
-        finally in.close()
-        val read = new String(out.toByteArray, StandardCharsets.UTF_8)
-        val expected = (0 until numMappers).map(payload(_, partitionId))
-        assert(read.length == expected.map(_.length).sum, s"partition $partitionId")
-        expected.foreach(e => assert(read.contains(e), s"partition $partitionId"))
-      }
+      app.readAndCheck(1)
       logInfo(s"Decommission with migration took ${decommissionMs}ms, " +
         s"replicate=$replicate, midStage=$midStage.")
     } finally {
-      shuffleClient.shutdown()
-      lifecycleManager.stop()
+      app.close()
     }
   }
 
@@ -262,7 +318,7 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
     runDecommission("app-decommission-mid-stage", replicate = false, midStage = true)
   }
 
-  // Each copy takes at least one 500ms chunk delay, longer than any single RPC may wait. The
+  // Every copy pushes at least two chunks 200ms apart, longer than any single RPC may wait. The
   // RPCs only start, poll and commit copies, so the move still finishes.
   test("copies slower than the migration ask timeout still finish") {
     runDecommission(
@@ -271,5 +327,84 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
       midStage = false,
       extraClientConf =
         Map(CelebornConf.CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ASK_TIMEOUT.key -> "300ms"))
+  }
+
+  test("a copy whose checksum differs from the source is never swapped in") {
+    val app = new TestApp(
+      "app-decommission-bad-copy",
+      replicate = false,
+      Map(CelebornConf.CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_MAX_ATTEMPTS.key -> "2"))
+    try {
+      (0 until numMappers).foreach(app.push(1, _))
+      val victim = app.victim(1)
+      app.endStage(1)
+      val groups = app.groups(1)
+      val before = placement(groups)
+      val onVictim = before.count(_._2 == victim.workerInfo.toUniqueId)
+      assert(onVictim > 0)
+
+      // The victim flips a byte in the first chunk of every copy. Size and offsets still match.
+      victim.conf.set(CelebornConf.TEST_WORKER_DECOMMISSION_MIGRATION_CORRUPT_PUSH.key, "true")
+      val exited = TargetedDecommissionSignalChecker.decommission(victim)
+      // Each location gets two tries, then stays on the victim.
+      eventually(timeout(2.minutes), interval(500.millis)) {
+        assert(app.migrations.gaveUpMoves.get == onVictim)
+      }
+      assert(app.migrations.refusedSwaps.get >= onVictim)
+      assert(placement(groups) == before, "no copy should be swapped in")
+      assert(app.handler(1).fileGroupVersion(1) == 0)
+      // Refused copies are destroyed on their destinations.
+      eventually(timeout(30.seconds), interval(200.millis)) {
+        assert(liveWorkers.forall(_.partitionMigrator.tagged(app.shuffleKey(1)) == 0))
+      }
+      app.readAndCheck(1)
+      assert(exited.getCount == 1, "the victim still waits for its locations")
+
+      // Once the app drops the shuffle, the victim has nothing to wait for.
+      app.lifecycleManager.unregisterShuffle(1)
+      retire(victim, exited)
+    } finally {
+      app.close()
+    }
+  }
+
+  test("a shuffle marked invalid after a fetch failure cancels its moves") {
+    val app = new TestApp("app-decommission-invalid", replicate = false)
+    try {
+      // Register the shuffle the way Spark does, so a fetch failure can mark it invalid.
+      app.lifecycleManager.registerShuffleTrackerCallback(new Consumer[Integer] {
+        override def accept(appShuffleId: Integer): Unit = {}
+      })
+      val shuffleId: Int = app.shuffleClient.getShuffleId(0, "0-0", true, false)._1
+      (0 until numMappers).foreach(app.push(shuffleId, _))
+      val victim = app.victim(shuffleId)
+      app.endStage(shuffleId)
+      val groups = app.groups(shuffleId)
+      val before = placement(groups)
+      val shuffleKey = app.shuffleKey(shuffleId)
+
+      // Slow copies, so they're still running when the shuffle turns invalid.
+      victim.conf.set(CelebornConf.TEST_WORKER_DECOMMISSION_MIGRATION_PUSH_DELAY.key, "2s")
+      val exited = TargetedDecommissionSignalChecker.decommission(victim)
+      eventually(timeout(30.seconds), interval(200.millis)) {
+        assert(victim.partitionMigrator.copiesOf(shuffleKey) > 0)
+      }
+      assert(app.shuffleClient.reportShuffleFetchFailure(0, shuffleId, 0L))
+
+      // Nothing waits for the copies: they're cancelled and the victim is released.
+      eventually(timeout(30.seconds), interval(200.millis)) {
+        assert(victim.partitionMigrator.releasedShuffleKeys.contains(shuffleKey))
+      }
+      assert(app.migrations.cancelledMoves.get > 0)
+      assert(victim.partitionMigrator.copiesOf(shuffleKey) == 0)
+      eventually(timeout(30.seconds), interval(200.millis)) {
+        assert(liveWorkers.forall(_.partitionMigrator.tagged(shuffleKey) == 0))
+      }
+      retire(victim, exited)
+      assert(placement(groups) == before, "no copy should be swapped in")
+      assert(app.handler(shuffleId).fileGroupVersion(shuffleId) == 0)
+    } finally {
+      app.close()
+    }
   }
 }

@@ -1407,10 +1407,16 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def workerDecommissionSignalCheckInterval: Long = get(WORKER_DECOMMISSION_SIGNAL_CHECK_INTERVAL)
   def workerDecommissionSignalFilePath: Option[String] = get(WORKER_DECOMMISSION_SIGNAL_FILE_PATH)
   def workerDecommissionMigrationEnabled: Boolean = get(WORKER_DECOMMISSION_MIGRATION_ENABLED)
-  def workerDecommissionMigrationImportThreads: Int =
-    get(WORKER_DECOMMISSION_MIGRATION_IMPORT_THREADS)
-  def testWorkerDecommissionMigrationImportChunkDelay: Long =
-    get(TEST_WORKER_DECOMMISSION_MIGRATION_IMPORT_CHUNK_DELAY)
+  def workerDecommissionMigrationFilesPerDisk: Int =
+    get(WORKER_DECOMMISSION_MIGRATION_FILES_PER_DISK)
+  def workerDecommissionMigrationPushesPerFile: Int =
+    get(WORKER_DECOMMISSION_MIGRATION_PUSHES_PER_FILE)
+  def workerDecommissionMigrationStreamIdleTimeout: Long =
+    get(WORKER_DECOMMISSION_MIGRATION_STREAM_IDLE_TIMEOUT)
+  def testWorkerDecommissionMigrationPushDelay: Long =
+    get(TEST_WORKER_DECOMMISSION_MIGRATION_PUSH_DELAY)
+  def testWorkerDecommissionMigrationCorruptPush: Boolean =
+    get(TEST_WORKER_DECOMMISSION_MIGRATION_CORRUPT_PUSH)
 
   // //////////////////////////////////////////////////////
   //            Graceful Shutdown & Recover              //
@@ -4686,33 +4692,62 @@ object CelebornConf extends Logging {
   val WORKER_DECOMMISSION_MIGRATION_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.worker.decommission.migration.enabled")
       .categories("worker")
-      .doc("Prototype. When true, the worker accepts requests from the LifecycleManager to " +
-        "pull committed shuffle files from a decommissioning worker into replica slots, and " +
-        "while decommissioning it stops waiting for a shuffle once the LifecycleManager has " +
-        "moved every location of it. It still waits for open fetch streams to close before it " +
-        "exits. Needs " +
+      .doc("Prototype. When true, a decommissioning worker copies committed shuffle files to " +
+        "replica slots on other workers when the LifecycleManager asks, and stops waiting for " +
+        "a shuffle once the LifecycleManager has moved every location of it. It still serves " +
+        "fetch streams that have started reading before it exits. Needs " +
         "`celeborn.client.shuffle.decommission.migration.enabled` on the application side.")
       .version("1.0.0")
       .booleanConf
       .createWithDefault(false)
 
-  val WORKER_DECOMMISSION_MIGRATION_IMPORT_THREADS: ConfigEntry[Int] =
-    buildConf("celeborn.worker.decommission.migration.import.threads")
+  val WORKER_DECOMMISSION_MIGRATION_FILES_PER_DISK: ConfigEntry[Int] =
+    buildConf("celeborn.worker.decommission.migration.filesPerDisk")
       .categories("worker")
-      .doc("Number of files a worker pulls at once from decommissioning workers.")
+      .doc("Number of files a decommissioning worker copies at once from each of its disks.")
+      .version("1.0.0")
+      .intConf
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefault(1)
+
+  val WORKER_DECOMMISSION_MIGRATION_PUSHES_PER_FILE: ConfigEntry[Int] =
+    buildConf("celeborn.worker.decommission.migration.pushesPerFile")
+      .categories("worker")
+      .doc("Number of PushData requests in flight for each file a decommissioning worker " +
+        "copies. Each push carries one chunk of the file.")
       .version("1.0.0")
       .intConf
       .checkValue(_ > 0, "must be positive")
       .createWithDefault(4)
 
-  val TEST_WORKER_DECOMMISSION_MIGRATION_IMPORT_CHUNK_DELAY: ConfigEntry[Long] =
-    buildConf("celeborn.test.worker.decommission.migration.importChunkDelay")
+  val WORKER_DECOMMISSION_MIGRATION_STREAM_IDLE_TIMEOUT: ConfigEntry[Long] =
+    buildConf("celeborn.worker.decommission.migration.streamIdleTimeout")
+      .categories("worker")
+      .doc("A decommissioning worker with migration on waits for fetch streams that have " +
+        "started reading before it exits. A stream that hasn't fetched a chunk for this long " +
+        "stops holding it.")
+      .version("1.0.0")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .createWithDefaultString("120s")
+
+  val TEST_WORKER_DECOMMISSION_MIGRATION_PUSH_DELAY: ConfigEntry[Long] =
+    buildConf("celeborn.test.worker.decommission.migration.pushDelay")
       .internal
       .categories("test", "worker")
-      .doc("Sleep after each chunk a worker pulls from a decommissioning worker.")
+      .doc("Sleep before each chunk a decommissioning worker pushes to a destination.")
       .version("1.0.0")
       .timeConf(TimeUnit.MILLISECONDS)
       .createWithDefault(0)
+
+  val TEST_WORKER_DECOMMISSION_MIGRATION_CORRUPT_PUSH: ConfigEntry[Boolean] =
+    buildConf("celeborn.test.worker.decommission.migration.corruptPush")
+      .internal
+      .categories("test", "worker")
+      .doc("Flip one byte of the first chunk a decommissioning worker pushes, after computing " +
+        "its checksum, so the copy doesn't match the source.")
+      .version("1.0.0")
+      .booleanConf
+      .createWithDefault(false)
 
   val WORKER_GRACEFUL_SHUTDOWN_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.worker.graceful.shutdown.enabled")

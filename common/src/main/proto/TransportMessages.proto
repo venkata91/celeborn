@@ -121,10 +121,10 @@ enum MessageType {
   REQUEST_WORKERS_RESPONSE = 98;
   RELEASE_DECOMMISSION_SHUFFLE = 99;
   RELEASE_DECOMMISSION_SHUFFLE_RESPONSE = 100;
-  IMPORT_PARTITIONS = 101;
-  GET_IMPORT_STATUS = 102;
-  CANCEL_IMPORT = 103;
-  IMPORT_STATUS_RESPONSE = 104;
+  START_MIGRATION = 101;
+  GET_MIGRATION_STATUS = 102;
+  CANCEL_MIGRATION = 103;
+  MIGRATION_STATUS_RESPONSE = 104;
 }
 
 enum StreamType {
@@ -149,6 +149,8 @@ message PbStorageInfo {
   int32 availableStorageTypes = 5;
   int64 fileSize = 6;
   repeated int64 chunkOffsets = 7;
+  // CRC32 of a migrated copy, set by CommitFiles for slots reserved with a migration id.
+  optional int64 checksum = 8;
 }
 
 message PbPartitionLocation {
@@ -606,6 +608,9 @@ message PbReserveSlots {
   int32 availableStorageTypes = 12;
   PbPackedPartitionLocationsPair partitionLocationsPair = 13;
   bool isSegmentGranularityVisible = 14;
+  // Nonzero when decommission migration reserves the slots. The worker refuses unique ids it
+  // already holds and tags the slots so only this migration can destroy them.
+  int64 migrationId = 15;
 }
 
 message PbReserveSlotsResponse {
@@ -641,6 +646,8 @@ message PbDestroyWorkerSlots {
   repeated string primaryLocations = 2;
   repeated string replicaLocation = 3;
   bool mockFailure = 4;
+  // Nonzero to destroy only slots reserved with this migration id.
+  int64 migrationId = 5;
 }
 
 message PbDestroyWorkerSlotsResponse {
@@ -659,55 +666,58 @@ message PbReleaseDecommissionShuffleResponse {
   int32 status = 1;
 }
 
-message PbImportPartition {
+message PbMigrationFile {
   // Committed file on the source worker.
-  string sourceFileName = 1;
+  string fileName = 1;
   // Replica slot the LifecycleManager reserved on the destination.
   PbPartitionLocation target = 2;
-  // Layout of the source file. The copy must match it exactly.
+  // Layout the LifecycleManager expects. The source checks it before copying.
   int64 fileSize = 3;
   repeated int64 chunkOffsets = 4;
 }
 
-// Sent by the LifecycleManager to a destination worker, which pulls each file from the source's
-// fetch server in the background and acks right away.
-message PbImportPartitions {
+// Sent by the LifecycleManager to a decommissioning worker, which acks right away and pushes
+// each file to its target as REPLICA PushData, one push per chunk.
+message PbStartMigration {
   int64 migrationId = 1;
   string shuffleKey = 2;
-  string sourceHost = 3;
-  int32 sourceFetchPort = 4;
-  repeated PbImportPartition partitions = 5;
+  repeated PbMigrationFile files = 3;
 }
 
-message PbGetImportStatus {
+message PbGetMigrationStatus {
   string shuffleKey = 1;
   repeated string uniqueIds = 2;
 }
 
-// Stops the imports and forgets them. The LifecycleManager destroys the slots itself.
-message PbCancelImport {
+// Stops the copies of this migration id and forgets them. The LifecycleManager destroys the
+// slots itself.
+message PbCancelMigration {
   string shuffleKey = 1;
-  repeated string uniqueIds = 2;
+  int64 migrationId = 2;
+  repeated string uniqueIds = 3;
 }
 
-message PbImportStatus {
+message PbMigrationStatus {
   enum State {
     UNKNOWN = 0;
-    RUNNING = 1;
-    DONE = 2;
-    FAILED = 3;
+    PENDING = 1;
+    RUNNING = 2;
+    DONE = 3;
+    FAILED = 4;
   }
   string uniqueId = 1;
   int64 migrationId = 2;
   State state = 3;
   int64 bytes = 4;
   string error = 5;
+  // CRC32 of the bytes pushed, set when DONE.
+  int64 checksum = 6;
 }
 
-// Reply to PbImportPartitions, PbGetImportStatus and PbCancelImport.
-message PbImportStatusResponse {
+// Reply to PbStartMigration, PbGetMigrationStatus and PbCancelMigration.
+message PbMigrationStatusResponse {
   int32 status = 1;
-  repeated PbImportStatus imports = 2;
+  repeated PbMigrationStatus files = 2;
 }
 
 message PbCheckForWorkerTimeout {

@@ -34,7 +34,7 @@ import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.metrics.MetricsSystem
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbCancelImport, PbGetImportStatus, PbImportPartitions, PbReleaseDecommissionShuffle, StorageInfo}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbCancelMigration, PbGetMigrationStatus, PbReleaseDecommissionShuffle, PbStartMigration, StorageInfo}
 import org.apache.celeborn.common.protocol.message.ControlMessages._
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc._
@@ -116,14 +116,15 @@ private[deploy] class Controller(
           userIdentifier,
           pushDataTimeout,
           partitionSplitEnabled,
-          isSegmentGranularityVisible) =>
+          isSegmentGranularityVisible,
+          migrationId) =>
       checkAuth(context, applicationId)
       val shuffleKey = Utils.makeShuffleKey(applicationId, shuffleId)
       workerSource.sample(WorkerSource.RESERVE_SLOTS_TIME, shuffleKey) {
         logDebug(s"Received ReserveSlots request, $shuffleKey, " +
           s"primary partitions: ${primaryLocations.asScala.map(_.getUniqueId).mkString(",")}; " +
           s"replica partitions: ${replicaLocations.asScala.map(_.getUniqueId).mkString(",")}.")
-        handleReserveSlots(
+        def reserve(): Boolean = handleReserveSlots(
           context,
           applicationId,
           shuffleId,
@@ -137,6 +138,15 @@ private[deploy] class Controller(
           pushDataTimeout,
           partitionSplitEnabled,
           isSegmentGranularityVisible)
+        if (migrationId != 0) {
+          partitionMigrator.reserveTagged(
+            context,
+            shuffleKey,
+            migrationId,
+            (primaryLocations.asScala ++ replicaLocations.asScala).toSeq)(reserve())
+        } else {
+          reserve()
+        }
         logDebug(s"ReserveSlots for $shuffleKey finished.")
       }
 
@@ -165,24 +175,40 @@ private[deploy] class Controller(
       logDebug(s"Done processed CommitFiles request with shuffleKey $shuffleKey, in " +
         s"$commitFilesTimeMs ms.")
 
-    case DestroyWorkerSlots(shuffleKey, primaryLocations, replicaLocations, mockFailure) =>
+    case DestroyWorkerSlots(
+          shuffleKey,
+          primaryLocations,
+          replicaLocations,
+          mockFailure,
+          migrationId) =>
       checkAuth(context, Utils.splitShuffleKey(shuffleKey)._1)
-      handleDestroy(context, shuffleKey, primaryLocations, replicaLocations, mockFailure)
+      if (migrationId != 0) {
+        // A migration destroys only the replica slots it reserved, committed or not.
+        handleDestroy(
+          context,
+          shuffleKey,
+          new jArrayList[String](),
+          partitionMigrator.untag(shuffleKey, migrationId, replicaLocations),
+          mockFailure,
+          migration = true)
+      } else {
+        handleDestroy(context, shuffleKey, primaryLocations, replicaLocations, mockFailure)
+      }
 
     case pb: PbReleaseDecommissionShuffle =>
       // An empty key is a probe that releases nothing, so it has no app to check.
       if (!pb.getShuffleKey.isEmpty) checkAuth(context, Utils.splitShuffleKey(pb.getShuffleKey)._1)
       partitionMigrator.handleRelease(context, pb)
 
-    case pb: PbImportPartitions =>
+    case pb: PbStartMigration =>
       checkAuth(context, Utils.splitShuffleKey(pb.getShuffleKey)._1)
-      partitionMigrator.handleImport(context, pb)
+      partitionMigrator.handleStart(context, pb)
 
-    case pb: PbGetImportStatus =>
+    case pb: PbGetMigrationStatus =>
       checkAuth(context, Utils.splitShuffleKey(pb.getShuffleKey)._1)
       partitionMigrator.handleGetStatus(context, pb)
 
-    case pb: PbCancelImport =>
+    case pb: PbCancelMigration =>
       checkAuth(context, Utils.splitShuffleKey(pb.getShuffleKey)._1)
       partitionMigrator.handleCancel(context, pb)
   }
@@ -200,14 +226,14 @@ private[deploy] class Controller(
       userIdentifier: UserIdentifier,
       pushDataTimeout: Long,
       partitionSplitEnabled: Boolean,
-      isSegmentGranularityVisible: Boolean): Unit = {
+      isSegmentGranularityVisible: Boolean): Boolean = {
     val shuffleKey = Utils.makeShuffleKey(applicationId, shuffleId)
     if (shutdown.get()) {
       val msg = "Current worker is shutting down!"
       logError(s"[handleReserveSlots] $msg")
       workerSource.incCounter(WorkerSource.RESERVE_SLOTS_FAIL_COUNT)
       context.reply(ReserveSlotsResponse(StatusCode.WORKER_SHUTDOWN, msg))
-      return
+      return false
     }
 
     if (storageManager.healthyLocalWorkingDirs().size <= 0 && remoteStorageDirs.isEmpty) {
@@ -215,7 +241,7 @@ private[deploy] class Controller(
       logError(s"[handleReserveSlots] $msg")
       workerSource.incCounter(WorkerSource.RESERVE_SLOTS_FAIL_COUNT)
       context.reply(ReserveSlotsResponse(StatusCode.NO_AVAILABLE_WORKING_DIR, msg))
-      return
+      return false
     }
 
     // do this once, and not for each location
@@ -241,7 +267,7 @@ private[deploy] class Controller(
       workerSource.incCounter(WorkerSource.RESERVE_SLOTS_FAIL_COUNT)
       destroyWriters(primaryLocs, shuffleKey)
       context.reply(ReserveSlotsResponse(StatusCode.RESERVE_SLOTS_FAILED, msg))
-      return
+      return false
     }
 
     val replicaLocs = createWriters(
@@ -264,7 +290,7 @@ private[deploy] class Controller(
       destroyWriters(primaryLocs, shuffleKey)
       destroyWriters(replicaLocs, shuffleKey)
       context.reply(ReserveSlotsResponse(StatusCode.RESERVE_SLOTS_FAILED, msg))
-      return
+      return false
     }
 
     // reserve success, update status
@@ -286,6 +312,7 @@ private[deploy] class Controller(
       logDebug(s"primary: $primaryLocs\nreplica: $replicaLocs.")
     }
     context.reply(ReserveSlotsResponse(StatusCode.SUCCESS))
+    true
   }
 
   private def createWriters(
@@ -426,9 +453,6 @@ private[deploy] class Controller(
                 val fileWriter = location.asInstanceOf[WorkingPartition].getFileWriter
                 waitMapPartitionRegionFinished(fileWriter, shuffleCommitTimeout)
                 val bytes = fileWriter.close()
-                if (!isPrimary) {
-                  partitionMigrator.applyImportedLayout(shuffleKey, uniqueId, fileWriter)
-                }
                 if (bytes > 0L) {
                   logDebug(
                     s"Commit file $shuffleKey $uniqueId ${fileWriter.getFilePath} success fileSize: $bytes")
@@ -438,6 +462,13 @@ private[deploy] class Controller(
                     failedIds.add(uniqueId)
                   } else {
                     val storageInfo = fileWriter.getStorageInfo
+                    val diskFile = fileWriter.getDiskFileInfo
+                    if (!isPrimary && diskFile != null && !diskFile.isDFS) {
+                      storageInfo.setChecksum(partitionMigrator.checksumIfTagged(
+                        shuffleKey,
+                        uniqueId,
+                        diskFile.getFilePath))
+                    }
                     committedStorageInfos.put(uniqueId, storageInfo)
                     if (fileWriter.getMapIdBitMap != null) {
                       committedMapIdBitMap.put(uniqueId, fileWriter.getMapIdBitMap)
@@ -764,7 +795,8 @@ private[deploy] class Controller(
       shuffleKey: String,
       primaryLocations: jList[String],
       replicaLocations: jList[String],
-      mockDestroyFailure: Boolean): Unit = {
+      mockDestroyFailure: Boolean,
+      migration: Boolean = false): Unit = {
     if (mockDestroyFailure) {
       context.reply(
         DestroyWorkerSlotsResponse(
@@ -773,8 +805,8 @@ private[deploy] class Controller(
           replicaLocations))
       return
     }
-    // check whether shuffleKey has registered
-    if (!partitionLocationInfo.containsShuffle(shuffleKey)) {
+    // check whether shuffleKey has registered. A migration's committed copy has no slot left.
+    if (!migration && !partitionLocationInfo.containsShuffle(shuffleKey)) {
       logWarning(s"Shuffle $shuffleKey not registered!")
       context.reply(
         DestroyWorkerSlotsResponse(

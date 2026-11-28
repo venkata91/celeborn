@@ -276,7 +276,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   }
   private val changePartitionManager = new ChangePartitionManager(conf, this)
   private val releasePartitionManager = new ReleasePartitionManager(conf, this)
-  private val decommissionMigrationManager =
+  private[celeborn] val decommissionMigrationManager =
     if (conf.clientShuffleDecommissionMigrationEnabled) {
       Some(new DecommissionMigrationManager(conf, this))
     } else {
@@ -1412,6 +1412,25 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     logInfo(s"Unregister for $shuffleId success.")
   }
 
+  /**
+   * Runs f under the lock that fetch failure handling takes for the shuffle, passing whether the
+   * shuffle id is still valid, so f can't interleave with marking it invalid.
+   */
+  private[client] def withShuffleIdLock[T](shuffleId: Int)(f: Boolean => T): T = {
+    celebornShuffleIdToAppShuffleIdMap.asScala.get(shuffleId) match {
+      case Some(appShuffleId) =>
+        Option(shuffleIdMapping.get(appShuffleId)) match {
+          case Some(shuffleIds) =>
+            shuffleIds.synchronized {
+              f(shuffleIds.values.exists { case (id, valid) => id == shuffleId && valid })
+            }
+          case None => f(false)
+        }
+      // Without a mapping a fetch failure doesn't rerun the stage, so the id stays valid.
+      case None => f(true)
+    }
+  }
+
   def unregisterAppShuffle(appShuffleId: Int, hasMapping: Boolean): Unit = {
     logInfo(s"Unregister appShuffleId $appShuffleId starts...")
     appShuffleDeterminateMap.remove(appShuffleId)
@@ -1447,7 +1466,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
   private[client] def reserveSlots(
       shuffleId: Int,
       slots: WorkerResource,
-      isSegmentGranularityVisible: Boolean = false): util.List[WorkerInfo] = {
+      isSegmentGranularityVisible: Boolean = false,
+      migrationId: Long = 0L): util.List[WorkerInfo] = {
     val reserveSlotFailedWorkers = new ShuffleFailedWorkers()
     val failureInfos = new util.concurrent.CopyOnWriteArrayList[String]()
     val workerPartitionLocations = slots.asScala.filter(p => !p._2._1.isEmpty || !p._2._2.isEmpty)
@@ -1469,7 +1489,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
             userIdentifier,
             conf.pushDataTimeoutMs,
             partitionSplitEnabled = true,
-            isSegmentGranularityVisible = isSegmentGranularityVisible))
+            isSegmentGranularityVisible = isSegmentGranularityVisible,
+            migrationId = migrationId))
         futures.add((future, workerInfo))
       }(ec)
     }
@@ -1543,7 +1564,9 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
         s"shuffleId $shuffleId " +
         s"failure:${failureInfos.asScala.foldLeft("")((x, y) => s"$x \n $y")}")
     }
-    workerStatusTracker.recordWorkerFailure(reserveSlotFailedWorkers)
+    // A migration's destination may refuse because it already holds the partition. That's no
+    // reason to exclude it, and the migration tries another one.
+    if (migrationId == 0L) workerStatusTracker.recordWorkerFailure(reserveSlotFailedWorkers)
     new util.ArrayList[WorkerInfo](reserveSlotFailedWorkers.asScala.keys.toList.asJava)
   }
 
@@ -1858,7 +1881,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
    */
   def destroySlotsWithRetry(
       shuffleId: Int,
-      slotsToDestroy: WorkerResource): Unit = {
+      slotsToDestroy: WorkerResource,
+      migrationId: Long = 0L): Unit = {
     val shuffleKey = Utils.makeShuffleKey(appUniqueId, shuffleId)
 
     def retryDestroy(status: DestroyFutureWithStatus, currentTime: Long): Unit = {
@@ -1877,7 +1901,8 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
       case (workerInfo, (primaryLocations, replicaLocations)) =>
         val primaryIds = primaryLocations.asScala.map(_.getUniqueId).asJava
         val replicaIds = replicaLocations.asScala.map(_.getUniqueId).asJava
-        val destroy = DestroyWorkerSlots(shuffleKey, primaryIds, replicaIds, mockDestroyFailure)
+        val destroy =
+          DestroyWorkerSlots(shuffleKey, primaryIds, replicaIds, mockDestroyFailure, migrationId)
         val future = workerInfo.endpoint.ask[DestroyWorkerSlotsResponse](destroy)
         futures.add(DestroyFutureWithStatus(future, destroy, workerInfo.endpoint, 1, startTime))
     }

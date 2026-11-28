@@ -653,6 +653,18 @@ public abstract class CelebornInputStream extends InputStream {
             }
             throw interrupted;
           }
+          if (locateMovedLocations && !fileDataReturned && isPartitionMoved(e)) {
+            // The worker released this file before we read any of it. Opening it again gets
+            // PARTITION_MOVED, which looks up the copy.
+            logger.warn(
+                "Fetch from {} got PARTITION_MOVED before any data, open it again",
+                currentReader.getLocation(),
+                e);
+            fetchChunkRetryCnt++;
+            currentReader.close();
+            currentReader = createReaderWithRetry(currentReader.getLocation(), null);
+            continue;
+          }
           shuffleClient.excludeFailedFetchLocation(
               currentReader.getLocation().hostAndFetchPort(), e);
           fetchChunkRetryCnt++;

@@ -102,12 +102,19 @@ class ReducePartitionCommitHandler(
   private val getReducerFileGroupResponseBroadcastMiniSize =
     conf.getReducerFileGroupBroadcastMiniSize
 
+  // Keyed by (shuffle id, file group version). A reply built from the groups before a
+  // decommission swap stays under the old version, so it's never served after the swap.
   // noinspection UnstableApiUsage
-  private val getReducerFileGroupRpcCache: Cache[Int, ByteBuffer] = CacheBuilder.newBuilder()
-    .concurrencyLevel(rpcCacheConcurrencyLevel)
-    .expireAfterAccess(rpcCacheExpireTime, TimeUnit.MILLISECONDS)
-    .maximumSize(rpcCacheSize)
-    .build().asInstanceOf[Cache[Int, ByteBuffer]]
+  private val getReducerFileGroupRpcCache: Cache[(Int, Long), ByteBuffer] =
+    CacheBuilder.newBuilder()
+      .concurrencyLevel(rpcCacheConcurrencyLevel)
+      .expireAfterAccess(rpcCacheExpireTime, TimeUnit.MILLISECONDS)
+      .maximumSize(rpcCacheSize)
+      .build().asInstanceOf[Cache[(Int, Long), ByteBuffer]]
+
+  // File group version each shuffle's live broadcast was built from, guarded by its lock.
+  private val broadcastVersions = JavaUtils.newConcurrentHashMap[Int, java.lang.Long]()
+  private val broadcastLocks = JavaUtils.newConcurrentHashMap[Int, Object]()
 
   private val newShuffleId2PushFailedBatchMapFunc
       : function.Function[Int, util.HashMap[String, LocationPushFailedBatches]] =
@@ -191,13 +198,31 @@ class ReducePartitionCommitHandler(
     shuffleIdLocks.remove(shuffleId)
     commitMetadataForReducer.remove(shuffleId)
     skewPartitionCompletenessValidator.remove(shuffleId)
-    getReducerFileGroupRpcCache.invalidate(shuffleId)
+    invalidateRpcCache(shuffleId, Long.MaxValue)
+    broadcastVersions.remove(shuffleId)
+    broadcastLocks.remove(shuffleId)
     super.removeExpiredShuffle(shuffleId)
   }
 
+  // Drops replies and the broadcast built from versions older than the current one.
   override def invalidateReducerFileGroupCache(shuffleId: Int): Unit = {
-    getReducerFileGroupRpcCache.invalidate(shuffleId)
+    val version = fileGroupVersion(shuffleId)
+    withBroadcastLock(shuffleId) {
+      if (Option(broadcastVersions.get(shuffleId)).exists(_ < version)) {
+        lifecycleManager.invalidatedBroadcastGetReducerFileGroupResponse(shuffleId)
+        broadcastVersions.remove(shuffleId)
+      }
+    }
+    invalidateRpcCache(shuffleId, version)
   }
+
+  private def invalidateRpcCache(shuffleId: Int, belowVersion: Long): Unit =
+    getReducerFileGroupRpcCache.asMap().keySet().removeIf { case (id, version) =>
+      id == shuffleId && version < belowVersion
+    }
+
+  private def withBroadcastLock[T](shuffleId: Int)(f: => T): T =
+    broadcastLocks.computeIfAbsent(shuffleId, (_: Int) => new Object).synchronized(f)
 
   override def tryFinalCommit(
       shuffleId: Int,
@@ -504,18 +529,20 @@ class ReducePartitionCommitHandler(
 
         // only check whether broadcast enabled for the UTs
         if (getReducerFileGroupResponseBroadcastEnabled) {
-          response = broadcastGetReducerFileGroup(shuffleId, response)
+          response = broadcastGetReducerFileGroup(shuffleId, version, response)
         }
 
         context.reply(response)
       } else {
         val nettyEnv = context.asInstanceOf[RemoteNettyRpcCallContext].nettyEnv
+        // Read before the groups, so a reply never claims a newer version than its locations.
+        val version = fileGroupVersion(shuffleId)
         val cachedMsg = getReducerFileGroupRpcCache.get(
-          shuffleId,
+          (shuffleId, version),
           new Callable[ByteBuffer]() {
             override def call(): ByteBuffer = {
               // Reuse a live broadcast before building anything
-              reusableBroadcast(shuffleId) match {
+              reusableBroadcast(shuffleId, version) match {
                 case Some(broadcastBytes) =>
                   logInfo(s"Shuffle $shuffleId reuses the live GetReducerFileGroupResponse" +
                     s" broadcast of ${broadcastBytes.length} bytes.")
@@ -526,7 +553,6 @@ class ReducePartitionCommitHandler(
                 case None =>
               }
 
-              val version = fileGroupVersion(shuffleId)
               val returnedMsg = GetReducerFileGroupResponse(
                 StatusCode.SUCCESS,
                 reducerFileGroupsMap.getOrDefault(shuffleId, JavaUtils.newConcurrentHashMap()),
@@ -545,7 +571,7 @@ class ReducePartitionCommitHandler(
 
               if (getReducerFileGroupResponseBroadcastEnabled &&
                 responseSize >= getReducerFileGroupResponseBroadcastMiniSize) {
-                val broadcastMsg = broadcastGetReducerFileGroup(shuffleId, returnedMsg)
+                val broadcastMsg = broadcastGetReducerFileGroup(shuffleId, version, returnedMsg)
                 if (broadcastMsg ne returnedMsg) {
                   val serializedBroadcastMsg = nettyEnv.serialize(broadcastMsg)
                   logInfo(s"Shuffle $shuffleId GetReducerFileGroupResponse size" +
@@ -566,9 +592,15 @@ class ReducePartitionCommitHandler(
     }
   }
 
-  private def reusableBroadcast(shuffleId: Int): Option[Array[Byte]] = {
+  private def reusableBroadcast(shuffleId: Int, version: Long): Option[Array[Byte]] = {
     if (getReducerFileGroupResponseBroadcastEnabled) {
-      lifecycleManager.cachedBroadcastGetReducerFileGroupResponse(shuffleId).filter(_.nonEmpty)
+      withBroadcastLock(shuffleId) {
+        if (Option(broadcastVersions.get(shuffleId)).forall(_ == version)) {
+          lifecycleManager.cachedBroadcastGetReducerFileGroupResponse(shuffleId).filter(_.nonEmpty)
+        } else {
+          None
+        }
+      }
     } else {
       None
     }
@@ -576,8 +608,24 @@ class ReducePartitionCommitHandler(
 
   private def broadcastGetReducerFileGroup(
       shuffleId: Int,
+      version: Long,
       response: GetReducerFileGroupResponse): GetReducerFileGroupResponse = {
-    lifecycleManager.broadcastGetReducerFileGroupResponse(shuffleId, response) match {
+    val broadcast = withBroadcastLock(shuffleId) {
+      val live = Option(broadcastVersions.get(shuffleId)).map(_.longValue())
+      if (live.exists(_ > version)) {
+        // Built from groups older than the live broadcast, so don't replace it.
+        None
+      } else {
+        // The Spark side hands back a shuffle's existing broadcast, so drop an older one first.
+        if (live.exists(_ < version)) {
+          lifecycleManager.invalidatedBroadcastGetReducerFileGroupResponse(shuffleId)
+        }
+        val bytes = lifecycleManager.broadcastGetReducerFileGroupResponse(shuffleId, response)
+        if (bytes.exists(_.nonEmpty)) broadcastVersions.put(shuffleId, version)
+        bytes
+      }
+    }
+    broadcast match {
       case Some(broadcastBytes) if broadcastBytes.nonEmpty =>
         GetReducerFileGroupResponse(
           response.status,

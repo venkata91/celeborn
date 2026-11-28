@@ -17,12 +17,15 @@
 
 package org.apache.celeborn.service.deploy.worker.storage;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.common.annotations.VisibleForTesting;
+import io.netty.channel.Channel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -52,6 +55,11 @@ public class ChunkStreamManager {
     public final TimeWindow fetchTimeMetric;
     // Used to keep track of the number of chunks being transferred and not finished yet.
     volatile long chunksBeingTransferred = 0L;
+    // Channel and time of the last open or chunk fetch. Decommission's drain uses them.
+    volatile Channel channel;
+    volatile long lastActiveMs = System.currentTimeMillis();
+    // Set by the first chunk fetch. Until then a reader can still go to a migrated copy.
+    public volatile boolean started;
 
     StreamState(
         String shuffleKey, ChunkBuffers buffers, String fileName, TimeWindow fetchTimeMetric) {
@@ -197,7 +205,60 @@ public class ChunkStreamManager {
   }
 
   public StreamState removeStreamState(long streamId) {
-    return streams.remove(streamId);
+    StreamState state = streams.remove(streamId);
+    if (state != null) {
+      shuffleStreamIds.computeIfPresent(
+          state.shuffleKey,
+          (key, ids) -> {
+            ids.remove(streamId);
+            return ids.isEmpty() ? null : ids;
+          });
+    }
+    return state;
+  }
+
+  /** Records an open or chunk fetch on the stream, from the given channel. */
+  public void streamActive(long streamId, Channel channel, boolean chunkFetched) {
+    StreamState state = streams.get(streamId);
+    if (state != null) {
+      state.channel = channel;
+      state.lastActiveMs = System.currentTimeMillis();
+      if (chunkFetched) {
+        state.started = true;
+      }
+    }
+  }
+
+  /** Streams whose last channel closed. */
+  public List<Long> closedStreams() {
+    List<Long> closed = new ArrayList<>();
+    streams.forEach(
+        (streamId, state) -> {
+          Channel channel = state.channel;
+          if (channel != null && !channel.isActive()) {
+            closed.add(streamId);
+          }
+        });
+    return closed;
+  }
+
+  /**
+   * Streams a reader is still on: it fetched a chunk, its channel is open, and it fetched within
+   * idleMs or has a chunk being sent.
+   */
+  public int readingStreams(long idleMs) {
+    long now = System.currentTimeMillis();
+    int count = 0;
+    for (StreamState state : streams.values()) {
+      Channel channel = state.channel;
+      if (state.started
+          && channel != null
+          && channel.isActive()
+          && (state.chunksBeingTransferred > 0 || now - state.lastActiveMs < idleMs)) {
+        count++;
+      }
+    }
+    return count;
   }
 
   public int getStreamsCount() {

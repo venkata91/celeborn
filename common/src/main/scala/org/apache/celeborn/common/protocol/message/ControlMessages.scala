@@ -495,7 +495,8 @@ object ControlMessages extends Logging {
       userIdentifier: UserIdentifier,
       pushDataTimeout: Long,
       partitionSplitEnabled: Boolean = false,
-      isSegmentGranularityVisible: Boolean = false)
+      isSegmentGranularityVisible: Boolean = false,
+      migrationId: Long = 0L)
     extends WorkerMessage
 
   case class ReserveSlotsResponse(
@@ -531,7 +532,8 @@ object ControlMessages extends Logging {
       shuffleKey: String,
       primaryLocations: util.List[String],
       replicaLocations: util.List[String],
-      var mockFailure: Boolean = false)
+      var mockFailure: Boolean = false,
+      migrationId: Long = 0L)
     extends WorkerMessage
 
   case class DestroyWorkerSlotsResponse(
@@ -996,7 +998,8 @@ object ControlMessages extends Logging {
           userIdentifier,
           pushDataTimeout,
           partitionSplitEnabled,
-          isSegmentGranularityVisible) =>
+          isSegmentGranularityVisible,
+          migrationId) =>
       val payload = PbReserveSlots.newBuilder()
         .setApplicationId(applicationId)
         .setShuffleId(shuffleId)
@@ -1010,6 +1013,7 @@ object ControlMessages extends Logging {
         .setPushDataTimeout(pushDataTimeout)
         .setPartitionSplitEnabled(partitionSplitEnabled)
         .setIsSegmentGranularityVisible(isSegmentGranularityVisible)
+        .setMigrationId(migrationId)
         .build().toByteArray
       new TransportMessage(MessageType.RESERVE_SLOTS, payload)
 
@@ -1067,12 +1071,18 @@ object ControlMessages extends Logging {
       val payload = builder.build().toByteArray
       new TransportMessage(MessageType.COMMIT_FILES_RESPONSE, payload)
 
-    case DestroyWorkerSlots(shuffleKey, primaryLocations, replicaLocations, mockFailure) =>
+    case DestroyWorkerSlots(
+          shuffleKey,
+          primaryLocations,
+          replicaLocations,
+          mockFailure,
+          migrationId) =>
       val payload = PbDestroyWorkerSlots.newBuilder()
         .setShuffleKey(shuffleKey)
         .addAllPrimaryLocations(primaryLocations)
         .addAllReplicaLocation(replicaLocations)
         .setMockFailure(mockFailure)
+        .setMigrationId(migrationId)
         .build().toByteArray
       new TransportMessage(MessageType.DESTROY, payload)
 
@@ -1108,17 +1118,17 @@ object ControlMessages extends Logging {
     case pb: PbReleaseDecommissionShuffleResponse =>
       new TransportMessage(MessageType.RELEASE_DECOMMISSION_SHUFFLE_RESPONSE, pb.toByteArray)
 
-    case pb: PbImportPartitions =>
-      new TransportMessage(MessageType.IMPORT_PARTITIONS, pb.toByteArray)
+    case pb: PbStartMigration =>
+      new TransportMessage(MessageType.START_MIGRATION, pb.toByteArray)
 
-    case pb: PbGetImportStatus =>
-      new TransportMessage(MessageType.GET_IMPORT_STATUS, pb.toByteArray)
+    case pb: PbGetMigrationStatus =>
+      new TransportMessage(MessageType.GET_MIGRATION_STATUS, pb.toByteArray)
 
-    case pb: PbCancelImport =>
-      new TransportMessage(MessageType.CANCEL_IMPORT, pb.toByteArray)
+    case pb: PbCancelMigration =>
+      new TransportMessage(MessageType.CANCEL_MIGRATION, pb.toByteArray)
 
-    case pb: PbImportStatusResponse =>
-      new TransportMessage(MessageType.IMPORT_STATUS_RESPONSE, pb.toByteArray)
+    case pb: PbMigrationStatusResponse =>
+      new TransportMessage(MessageType.MIGRATION_STATUS_RESPONSE, pb.toByteArray)
   }
 
   // TODO change return type to GeneratedMessageV3
@@ -1528,7 +1538,8 @@ object ControlMessages extends Logging {
           userIdentifier,
           pbReserveSlots.getPushDataTimeout,
           pbReserveSlots.getPartitionSplitEnabled,
-          pbReserveSlots.getIsSegmentGranularityVisible)
+          pbReserveSlots.getIsSegmentGranularityVisible,
+          pbReserveSlots.getMigrationId)
 
       case RESERVE_SLOTS_RESPONSE_VALUE =>
         val pbReserveSlotsResponse = PbReserveSlotsResponse.parseFrom(message.getPayload)
@@ -1582,7 +1593,8 @@ object ControlMessages extends Logging {
           pbDestroy.getShuffleKey,
           pbDestroy.getPrimaryLocationsList,
           pbDestroy.getReplicaLocationList,
-          pbDestroy.getMockFailure)
+          pbDestroy.getMockFailure,
+          pbDestroy.getMigrationId)
 
       case DESTROY_RESPONSE_VALUE =>
         val pbDestroyResponse = PbDestroyWorkerSlotsResponse.parseFrom(message.getPayload)
@@ -1641,17 +1653,17 @@ object ControlMessages extends Logging {
       case RELEASE_DECOMMISSION_SHUFFLE_RESPONSE_VALUE =>
         PbReleaseDecommissionShuffleResponse.parseFrom(message.getPayload)
 
-      case IMPORT_PARTITIONS_VALUE =>
-        PbImportPartitions.parseFrom(message.getPayload)
+      case START_MIGRATION_VALUE =>
+        PbStartMigration.parseFrom(message.getPayload)
 
-      case GET_IMPORT_STATUS_VALUE =>
-        PbGetImportStatus.parseFrom(message.getPayload)
+      case GET_MIGRATION_STATUS_VALUE =>
+        PbGetMigrationStatus.parseFrom(message.getPayload)
 
-      case CANCEL_IMPORT_VALUE =>
-        PbCancelImport.parseFrom(message.getPayload)
+      case CANCEL_MIGRATION_VALUE =>
+        PbCancelMigration.parseFrom(message.getPayload)
 
-      case IMPORT_STATUS_RESPONSE_VALUE =>
-        PbImportStatusResponse.parseFrom(message.getPayload)
+      case MIGRATION_STATUS_RESPONSE_VALUE =>
+        PbMigrationStatusResponse.parseFrom(message.getPayload)
 
       case REPORT_BARRIER_STAGE_ATTEMPT_FAILURE_VALUE =>
         PbReportBarrierStageAttemptFailure.parseFrom(message.getPayload)

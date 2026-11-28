@@ -84,6 +84,9 @@ public class StorageInfo implements Serializable {
 
   public List<Long> chunkOffsets;
 
+  // CRC32 of a migrated copy, -1 when not computed.
+  public long checksum = -1;
+
   public StorageInfo() {}
 
   public StorageInfo(Type type, boolean isFinal, String filePath) {
@@ -166,6 +169,14 @@ public class StorageInfo implements Serializable {
 
   public long getFileSize() {
     return fileSize;
+  }
+
+  public long getChecksum() {
+    return checksum;
+  }
+
+  public void setChecksum(long checksum) {
+    this.checksum = checksum;
   }
 
   @Override
@@ -282,6 +293,9 @@ public class StorageInfo implements Serializable {
     if (storageInfo.getChunkOffsets() != null) {
       builder.addAllChunkOffsets(storageInfo.getChunkOffsets());
     }
+    if (storageInfo.checksum >= 0) {
+      builder.setChecksum(storageInfo.checksum);
+    }
     if (filePath != null) {
       builder.setFilePath(filePath);
     }
@@ -289,14 +303,19 @@ public class StorageInfo implements Serializable {
   }
 
   public static StorageInfo fromPb(PbStorageInfo pbStorageInfo) {
-    return new StorageInfo(
-        typesMap.get(pbStorageInfo.getType()),
-        pbStorageInfo.getMountPoint(),
-        pbStorageInfo.getFinalResult(),
-        pbStorageInfo.getFilePath(),
-        pbStorageInfo.getAvailableStorageTypes(),
-        pbStorageInfo.getFileSize(),
-        pbStorageInfo.getChunkOffsetsList());
+    StorageInfo storageInfo =
+        new StorageInfo(
+            typesMap.get(pbStorageInfo.getType()),
+            pbStorageInfo.getMountPoint(),
+            pbStorageInfo.getFinalResult(),
+            pbStorageInfo.getFilePath(),
+            pbStorageInfo.getAvailableStorageTypes(),
+            pbStorageInfo.getFileSize(),
+            pbStorageInfo.getChunkOffsetsList());
+    if (pbStorageInfo.hasChecksum()) {
+      storageInfo.checksum = pbStorageInfo.getChecksum();
+    }
+    return storageInfo;
   }
 
   public static int getAvailableTypes(List<Type> types) {
