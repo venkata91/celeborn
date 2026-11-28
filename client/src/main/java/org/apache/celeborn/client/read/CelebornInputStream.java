@@ -609,7 +609,9 @@ public abstract class CelebornInputStream extends InputStream {
           && !readSkewPartitionWithoutMapRange) {
         return null;
       }
-      PartitionLocation moved = shuffleClient.locateMovedPartition(shuffleId, partitionId, failed);
+      PartitionLocation moved =
+          shuffleClient.locateMovedPartition(
+              shuffleId, partitionId, failed, partitionLocationToChunkRange != null);
       if (moved != null) {
         logger.warn(
             "Read of {} failed, it moved to {}, continue there",
@@ -648,14 +650,16 @@ public abstract class CelebornInputStream extends InputStream {
         return e;
       }
       PartitionLocation failed = currentReader.getLocation();
-      PartitionLocation moved = shuffleClient.locateMovedPartition(shuffleId, partitionId, failed);
+      PartitionLocation moved =
+          shuffleClient.locateMovedPartition(
+              shuffleId, partitionId, failed, partitionLocationToChunkRange != null);
       if (moved == null) {
         return e;
       }
       return new MovedPartitionReadException(
           "Read of "
               + failed
-              + " failed after it returned data, and the file moved to "
+              + " failed after it returned data, and a copy is now on "
               + moved.hostAndFetchPort()
               + ". Retry the task to read the copy.",
           e);

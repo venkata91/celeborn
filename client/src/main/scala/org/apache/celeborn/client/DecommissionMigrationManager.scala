@@ -29,7 +29,7 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.WorkerInfo
 import org.apache.celeborn.common.protocol._
-import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse, WorkerResource}
+import org.apache.celeborn.common.protocol.message.ControlMessages.{CommitFiles, CommitFilesResponse, DestroyWorkerSlots, WorkerResource}
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.util.{PbSerDeUtils, ThreadUtils, Utils}
 
@@ -255,6 +255,8 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
       lifecycleManager.reserveSlots(shuffleId, slotsOf(moves), migrationId = migrationId)
         .asScala.toSet
     val (unreserved, reserved) = moves.partition(m => failedReserve.contains(m.dest))
+    // A reserve that timed out may still go through, and nothing else would drop its tagged slot.
+    destroyOnce(unreserved)
     unreserved.foreach(m => recordFailure(m))
     if (reserved.isEmpty) return
 
@@ -285,6 +287,7 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
   }
 
   private def poll(moves: Seq[Move]): Unit = {
+    val committed = mutable.ArrayBuffer[Move]()
     moves.groupBy(m => (m.source, m.shuffleId)).foreach { case ((source, shuffleId), group) =>
       val request = PbGetMigrationStatus.newBuilder()
         .setShuffleKey(Utils.makeShuffleKey(appUniqueId, shuffleId))
@@ -312,13 +315,20 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
           }
           abort(failed, countFailure = true)
           done.groupBy(_._1.dest).foreach { case (dest, copied) =>
-            commitAndSwap(dest, shuffleId, copied)
+            committed ++= commit(dest, shuffleId, copied)
           }
       }
     }
+    // One version bump per shuffle per round. Each bump retires the broadcast and destroys the
+    // one before it, so a second bump in the same round could destroy a broadcast an executor
+    // is still fetching.
+    committed.toSeq.groupBy(_.shuffleId).foreach { case (shuffleId, verified) =>
+      swapAll(shuffleId, verified)
+    }
   }
 
-  private def commitAndSwap(dest: WorkerInfo, shuffleId: Int, copied: Seq[(Move, Long)]): Unit = {
+  // Commits the copies on dest and returns the ones that match their source. Aborts the rest.
+  private def commit(dest: WorkerInfo, shuffleId: Int, copied: Seq[(Move, Long)]): Seq[Move] = {
     val moves = copied.map(_._1)
     val handler = lifecycleManager.commitManager.getCommitHandler(shuffleId)
     val commit = CommitFiles(
@@ -367,7 +377,12 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
           logWarning(s"Commit of migrated $shuffleId on ${dest.readableAddress()} failed.", e)
           Nil
       }
+    abort(moves.filterNot(verified.contains), countFailure = true)
+    verified
+  }
 
+  private def swapAll(shuffleId: Int, verified: Seq[Move]): Unit = {
+    val handler = lifecycleManager.commitManager.getCommitHandler(shuffleId)
     // The fetch failure handler marks a shuffle invalid under the same lock, so a swap never
     // lands in a shuffle that's being recomputed.
     val (swapped, version) = lifecycleManager.withShuffleIdLock(shuffleId) { valid =>
@@ -378,7 +393,7 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
         (Nil, 0L)
       }
     }
-    abort(moves.filterNot(swapped.contains), countFailure = true)
+    abort(verified.filterNot(swapped.contains), countFailure = true)
     swapped.foreach { m =>
       inFlight.remove(m.key)
       failures.remove(m.sourceKey)
@@ -388,7 +403,8 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
       // source is released.
       handler.invalidateReducerFileGroupCache(shuffleId)
       logInfo(s"Moved ${swapped.size} locations of shuffle $shuffleId to " +
-        s"${dest.readableAddress()}, file group version $version.")
+        s"${swapped.map(_.dest.readableAddress()).distinct.mkString(", ")}, " +
+        s"file group version $version.")
     }
   }
 
@@ -459,18 +475,42 @@ class DecommissionMigrationManager(conf: CelebornConf, lifecycleManager: Lifecyc
           .setMigrationId(migrationId)
           .addAllUniqueIds(group.map(_.newLoc.getUniqueId).asJava)
           .build()
-        ask(source, cancel)
+        // A worker that failed a request this round may only be slow, so it still gets the
+        // cancel and the destroy, without waiting for the reply.
+        if (unreachable.contains(source)) tell(source, cancel) else ask(source, cancel)
     }
-    // An unreachable destination keeps its tagged slots until the shuffle expires there.
-    moves.filterNot(m => unreachable.contains(m.dest)).groupBy(m => (m.shuffleId, m.migrationId))
-      .foreach { case ((shuffleId, migrationId), group) =>
+    val (slow, reachable) = moves.partition(m => unreachable.contains(m.dest))
+    reachable.groupBy(m => (m.shuffleId, m.migrationId)).foreach {
+      case ((shuffleId, migrationId), group) =>
         lifecycleManager.destroySlotsWithRetry(shuffleId, slotsOf(group), migrationId)
-      }
+    }
+    destroyOnce(slow)
     moves.foreach { m =>
       inFlight.remove(m.key)
       if (countFailure) recordFailure(m)
     }
   }
+
+  private def destroyOnce(moves: Seq[Move]): Unit =
+    moves.groupBy(m => (m.dest, m.shuffleId, m.migrationId)).foreach {
+      case ((dest, shuffleId, migrationId), group) =>
+        tell(
+          dest,
+          DestroyWorkerSlots(
+            Utils.makeShuffleKey(appUniqueId, shuffleId),
+            util.Collections.emptyList(),
+            group.map(_.newLoc.getUniqueId).asJava,
+            mockFailure = false,
+            migrationId = migrationId))
+    }
+
+  private def tell(worker: WorkerInfo, message: AnyRef): Unit =
+    try {
+      worker.endpoint.ask[AnyRef](message)
+    } catch {
+      case NonFatal(e) =>
+        logWarning(s"${message.getClass.getSimpleName} to ${worker.readableAddress()} failed.", e)
+    }
 
   private def recordFailure(m: Move): Unit = {
     val key = m.sourceKey

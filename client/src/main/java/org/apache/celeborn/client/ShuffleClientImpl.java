@@ -2082,17 +2082,18 @@ public class ShuffleClientImpl extends ShuffleClient {
 
   @Override
   public PartitionLocation locateMovedPartition(
-      int shuffleId, int partitionId, PartitionLocation failed) {
+      int shuffleId, int partitionId, PartitionLocation failed, boolean byChunkIndex) {
     Tuple3<ReduceFileGroups, String, Exception> cached = reduceFileGroupsMap.get(shuffleId);
     PartitionLocation moved =
-        cached == null ? null : findMovedLocation(cached._1(), partitionId, failed);
+        cached == null ? null : findMovedLocation(cached._1(), partitionId, failed, byChunkIndex);
     if (moved != null) {
       return moved;
     }
     synchronized (fileGroupLoadLocks.computeIfAbsent(shuffleId, id -> new Object())) {
       // Another task may have refreshed the cache while we waited.
       cached = reduceFileGroupsMap.get(shuffleId);
-      moved = cached == null ? null : findMovedLocation(cached._1(), partitionId, failed);
+      moved =
+          cached == null ? null : findMovedLocation(cached._1(), partitionId, failed, byChunkIndex);
       if (moved != null) {
         return moved;
       }
@@ -2108,13 +2109,20 @@ public class ShuffleClientImpl extends ShuffleClient {
       if (cached == null || cached._1() == null || cached._1().version < loaded._1().version) {
         reduceFileGroupsMap.put(shuffleId, loaded);
       }
-      return findMovedLocation(loaded._1(), partitionId, failed);
+      return findMovedLocation(loaded._1(), partitionId, failed, byChunkIndex);
     }
   }
 
-  // Same unique id on a worker that is neither the failed one nor its peer.
-  private static PartitionLocation findMovedLocation(
-      ReduceFileGroups fileGroups, int partitionId, PartitionLocation failed) {
+  // Same unique id on a worker that is neither the failed one nor its peer. The failed peer may
+  // be stale, so a copy of the peer can pass that test. Its chunks differ, though, and a move
+  // keeps a location in its place, entry or peer. Chunk range reads only open entries, so they
+  // only take an entry with the same chunks.
+  @VisibleForTesting
+  static PartitionLocation findMovedLocation(
+      ReduceFileGroups fileGroups,
+      int partitionId,
+      PartitionLocation failed,
+      boolean byChunkIndex) {
     if (fileGroups == null || fileGroups.partitionGroups == null) {
       return null;
     }
@@ -2125,16 +2133,30 @@ public class ShuffleClientImpl extends ShuffleClient {
     String failedAddress = failed.hostAndFetchPort();
     String peerAddress = failed.hasPeer() ? failed.getPeer().hostAndFetchPort() : null;
     for (PartitionLocation location : locations) {
-      for (PartitionLocation candidate : new PartitionLocation[] {location, location.getPeer()}) {
+      PartitionLocation[] candidates =
+          byChunkIndex
+              ? new PartitionLocation[] {location}
+              : new PartitionLocation[] {location, location.getPeer()};
+      for (PartitionLocation candidate : candidates) {
         if (candidate != null
             && candidate.getUniqueId().equals(failed.getUniqueId())
             && !candidate.hostAndFetchPort().equals(failedAddress)
-            && !candidate.hostAndFetchPort().equals(peerAddress)) {
+            && !candidate.hostAndFetchPort().equals(peerAddress)
+            && (!byChunkIndex || sameChunks(candidate, failed))) {
           return candidate;
         }
       }
     }
     return null;
+  }
+
+  private static boolean sameChunks(PartitionLocation a, PartitionLocation b) {
+    StorageInfo x = a.getStorageInfo();
+    StorageInfo y = b.getStorageInfo();
+    return x != null
+        && y != null
+        && x.getFileSize() == y.getFileSize()
+        && Objects.equals(x.getChunkOffsets(), y.getChunkOffsets());
   }
 
   protected String loadFileGroupException(int shuffleId, int partitionId, String exceptionMsg) {

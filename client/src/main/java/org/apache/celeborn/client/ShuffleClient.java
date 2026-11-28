@@ -411,10 +411,12 @@ public abstract class ShuffleClient {
 
   /**
    * Where {@code failed} is now if decommission migration moved it, or null. Asks the
-   * LifecycleManager again when the cached file groups don't know.
+   * LifecycleManager again when the cached file groups don't know. With {@code byChunkIndex} the
+   * caller reads a chunk range worked out from {@code failed}'s chunks, which only a copy of {@code
+   * failed} itself has, not a copy of its peer.
    */
   public PartitionLocation locateMovedPartition(
-      int shuffleId, int partitionId, PartitionLocation failed) {
+      int shuffleId, int partitionId, PartitionLocation failed, boolean byChunkIndex) {
     return null;
   }
 
