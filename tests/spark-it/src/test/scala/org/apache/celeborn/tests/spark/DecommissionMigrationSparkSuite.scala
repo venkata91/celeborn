@@ -17,9 +17,11 @@
 
 package org.apache.celeborn.tests.spark
 
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 
 import scala.collection.JavaConverters._
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.duration.Duration
 
 import org.apache.spark.{HashPartitioner, ShuffleDependency, SparkConf, SparkContextHelper}
 import org.apache.spark.rdd.RDD
@@ -51,23 +53,27 @@ class DecommissionMigrationSparkSuite extends SparkTestBase {
         classOf[TargetedDecommissionSignalChecker].getName,
       CelebornConf.WORKER_DECOMMISSION_SIGNAL_CHECK_INTERVAL.key -> "200ms",
       CelebornConf.WORKER_DECOMMISSION_CHECK_INTERVAL.key -> "500ms",
-      CelebornConf.WORKER_DECOMMISSION_FORCE_EXIT_TIMEOUT.key -> "10min")
+      CelebornConf.WORKER_DECOMMISSION_FORCE_EXIT_TIMEOUT.key -> "10min",
+      // Small flushes and chunks, so a paused reader still has chunks left to fetch.
+      CelebornConf.WORKER_FLUSHER_BUFFER_SIZE.key -> "4k",
+      CelebornConf.SHUFFLE_CHUNK_SIZE.key -> "4k")
     // Each test retires one worker, and the last test still needs a second one to move data to.
-    setupMiniClusterWithRandomPorts(workerConf = workerConf, workerNum = 4)
+    setupMiniClusterWithRandomPorts(workerConf = workerConf, workerNum = 5)
   }
 
   override def beforeEach(): Unit = {
     ShuffleClient.reset()
   }
 
-  private def newSession(): SparkSession = {
+  private def newSession(extraConf: Map[String, String] = Map.empty): SparkSession = {
     val sparkConf = new SparkConf().setAppName("celeborn-decommission-migration")
       .setMaster("local[2]")
-    SparkSession.builder()
+    val builder = SparkSession.builder()
       .config(updateSparkConf(sparkConf, ShuffleMode.HASH))
       .config(s"spark.${CelebornConf.CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ENABLED.key}", "true")
       .config(s"spark.${CelebornConf.APPLICATION_HEARTBEAT_INTERVAL.key}", "1s")
-      .getOrCreate()
+    extraConf.foreach { case (k, v) => builder.config(s"spark.$k", v) }
+    builder.getOrCreate()
   }
 
   private def records(spark: SparkSession, mapRuns: LongAccumulator): RDD[Int] =
@@ -80,7 +86,9 @@ class DecommissionMigrationSparkSuite extends SparkTestBase {
     rdd.map(i => (i, s"value-$i-" * 16)).partitionBy(new HashPartitioner(numPartitions))
 
   // (partition, records, total value length, sum of value hashes), one row per reduce partition.
-  private def summarize(shuffled: RDD[(Int, String)]): Seq[(Int, Long, Long, Long)] =
+  private def summarize(
+      shuffled: RDD[(Int, String)],
+      pauseAfterFirstRecord: Boolean = false): Seq[(Int, Long, Long, Long)] =
     shuffled.mapPartitionsWithIndex { (index, it) =>
       var count = 0L
       var length = 0L
@@ -89,6 +97,7 @@ class DecommissionMigrationSparkSuite extends SparkTestBase {
         count += 1
         length += v.length
         hash += v.hashCode
+        if (pauseAfterFirstRecord && count == 1) pauseReader(index)
       }
       Iterator((index, count, length, hash))
     }.collect().toSeq.sortBy(_._1)
@@ -100,7 +109,9 @@ class DecommissionMigrationSparkSuite extends SparkTestBase {
   // Picks the live worker holding the most committed locations. Slot bookkeeping can't be used
   // because the LifecycleManager clears it at stage end.
   private def busiestLiveWorker(): Worker = {
-    val shuffleIds = lifecycleManager.registeredShuffle.asScala.toSeq
+    // The mid-stage test calls this when its only shuffle, the baseline, may be unregistered.
+    val shuffleIds = Some(liveShuffles()).filter(_.nonEmpty)
+      .getOrElse(lifecycleManager.registeredShuffle.asScala.toSeq)
     eventually(timeout(30.seconds), interval(100.millis)) {
       assert(shuffleIds.forall(lifecycleManager.commitManager.isStageEnd))
     }
@@ -136,8 +147,13 @@ class DecommissionMigrationSparkSuite extends SparkTestBase {
       .flatMap(l => Seq(l) ++ Option(l.getPeer))
   }
 
+  // Spark may unregister an earlier shuffle. The source releases those without moving them.
+  private def liveShuffles(): Seq[Int] =
+    lifecycleManager.registeredShuffle.asScala.toSeq
+      .filterNot(lifecycleManager.getUnregisterShuffleTime().containsKey(_))
+
   private def assertMovedOff(victim: Worker): Unit = {
-    val shuffleIds = lifecycleManager.registeredShuffle.asScala.toSeq
+    val shuffleIds = liveShuffles()
     shuffleIds.foreach { id =>
       assert(locations(id).forall(_.getWorker.toUniqueId != victim.workerInfo.toUniqueId))
     }
@@ -189,21 +205,70 @@ class DecommissionMigrationSparkSuite extends SparkTestBase {
     }
   }
 
-  // Known gap: executors cache file groups and never ask again, so a reducer that read before
-  // the move still points at the old worker. This records what Spark does about it today.
-  test("reducer that cached locations before the move falls back to rerunning the map stage") {
+  // The executor keeps the file groups it got before the move. Opening a file on the gone worker
+  // fails, so the reader asks the LifecycleManager where the file went and opens the copy.
+  test("reducer that cached locations before the move reads the moved copies") {
     val spark = newSession()
     try {
       val mapRuns = spark.sparkContext.longAccumulator
       val shuffled = shuffle(records(spark, mapRuns))
       val baseline = summarize(shuffled)
       assert(mapRuns.value == numRecords)
-      decommission(busiestLiveWorker())
+      val victim = busiestLiveWorker()
+      decommission(victim)
 
       assert(summarize(shuffled) == baseline)
-      logInfo(s"Map side ran ${mapRuns.value} records for $numRecords inputs.")
-      assert(mapRuns.value > numRecords, "a stale cached location should force a map rerun")
+      assert(mapRuns.value == numRecords, "the map stage should not run again")
+      assertMovedOff(victim)
     } finally {
+      spark.stop()
+    }
+  }
+
+  test("reducer that started reading from the worker finishes there before it exits") {
+    // One chunk in flight, so a reader paused after its first record still has chunks to fetch.
+    val spark = newSession(Map(CelebornConf.CLIENT_FETCH_MAX_REQS_IN_FLIGHT.key -> "1"))
+    readGate = new CountDownLatch(1)
+    try {
+      val baseline = summarize(shuffle(records(spark, spark.sparkContext.longAccumulator)))
+      val mapRuns = spark.sparkContext.longAccumulator
+      val shuffled = shuffle(records(spark, mapRuns))
+      runMapStage(shuffled)
+
+      // local[2] runs two reduce tasks at a time. Both stop after their first record.
+      pausedReaders.clear()
+      readersPaused = new CountDownLatch(2)
+      val result = Future(summarize(shuffled, pauseAfterFirstRecord = true))(
+        ExecutionContext.global)
+      assert(readersPaused.await(1, TimeUnit.MINUTES), "reduce tasks should start")
+      val shuffleId = lifecycleManager.registeredShuffle.asScala.max
+      val reading = lifecycleManager.commitManager.getCommitHandler(shuffleId)
+        .getReducerFileGroups(shuffleId).get(pausedReaders.peek()).asScala.head
+      assert(reading.getStorageInfo.getChunkOffsets.size > 3, "the file needs 3+ chunks")
+      val victim = workerInfos.keys.find(_.workerInfo == reading.getWorker).get
+      assert(victim.fetchHandler.chunkStreamManager.getStreamsCount > 0)
+
+      val start = System.currentTimeMillis()
+      val exited = TargetedDecommissionSignalChecker.decommission(victim)
+      // Every location moves and the victim stops waiting for every shuffle, but the paused
+      // reader's open stream keeps it serving.
+      eventually(timeout(2.minutes), interval(200.millis)) {
+        assertMovedOff(victim)
+        val pending = victim.storageManager.shuffleKeySet()
+        pending.removeAll(victim.partitionMigrator.releasedShuffleKeys)
+        assert(pending.isEmpty)
+      }
+      assert(!exited.await(3, TimeUnit.SECONDS), "the victim should wait for the open stream")
+      assert(victim.fetchHandler.chunkStreamManager.getStreamsCount > 0)
+
+      // The reader finishes on the victim. Losing it mid-read would fail the fetch and rerun
+      // the map stage.
+      readGate.countDown()
+      assert(Await.result(result, Duration(2, TimeUnit.MINUTES)) == baseline)
+      awaitExitAndStop(victim, exited, start)
+      assert(mapRuns.value == numRecords, "the map stage should not run again")
+    } finally {
+      readGate.countDown()
       spark.stop()
     }
   }
@@ -213,6 +278,18 @@ object DecommissionMigrationSparkSuite {
   // Map tasks run in this JVM under local mode, so they reach the worker through these.
   @volatile var midStageVictim: Worker = _
   @volatile var midStageExited: CountDownLatch = _
+  @volatile var readGate: CountDownLatch = new CountDownLatch(0)
+  @volatile var readersPaused: CountDownLatch = new CountDownLatch(0)
+  val pausedReaders = new ConcurrentLinkedQueue[Int]()
+
+  def pauseReader(partition: Int): Unit = {
+    val gate = readGate
+    if (gate.getCount > 0) {
+      pausedReaders.add(partition)
+      readersPaused.countDown()
+      gate.await(5, TimeUnit.MINUTES)
+    }
+  }
 
   def lifecycleManager: LifecycleManager =
     SparkContextHelper.env.shuffleManager.asInstanceOf[SparkShuffleManager].getLifecycleManager

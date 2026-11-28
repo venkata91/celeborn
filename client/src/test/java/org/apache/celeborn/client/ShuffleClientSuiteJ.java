@@ -678,7 +678,8 @@ public class ShuffleClientSuiteJ {
                   Collections.emptySet(),
                   Collections.emptyMap(),
                   new byte[0],
-                  SerdeVersion.V1);
+                  SerdeVersion.V1,
+                  0L);
             });
 
     when(endpointRef.askSync(any(), any(), any(Integer.class), any(Long.class), any()))
@@ -692,7 +693,8 @@ public class ShuffleClientSuiteJ {
                   Collections.emptySet(),
                   Collections.emptyMap(),
                   new byte[0],
-                  SerdeVersion.V1);
+                  SerdeVersion.V1,
+                  0L);
             });
 
     shuffleClient =
@@ -737,7 +739,8 @@ public class ShuffleClientSuiteJ {
                   Collections.emptySet(),
                   Collections.emptyMap(),
                   new byte[0],
-                  SerdeVersion.V1);
+                  SerdeVersion.V1,
+                  0L);
             });
 
     when(endpointRef.askSync(any(), any(), any(Integer.class), any(Long.class), any()))
@@ -750,7 +753,8 @@ public class ShuffleClientSuiteJ {
                   Collections.emptySet(),
                   Collections.emptyMap(),
                   new byte[0],
-                  SerdeVersion.V1);
+                  SerdeVersion.V1,
+                  0L);
             });
 
     shuffleClient =
@@ -773,7 +777,8 @@ public class ShuffleClientSuiteJ {
                   Collections.emptySet(),
                   Collections.emptyMap(),
                   new byte[0],
-                  SerdeVersion.V1);
+                  SerdeVersion.V1,
+                  0L);
             });
 
     when(endpointRef.askSync(any(), any(), any(Integer.class), any(Long.class), any()))
@@ -786,7 +791,8 @@ public class ShuffleClientSuiteJ {
                   Collections.emptySet(),
                   Collections.emptyMap(),
                   new byte[0],
-                  SerdeVersion.V1);
+                  SerdeVersion.V1,
+                  0L);
             });
 
     shuffleClient =
@@ -809,7 +815,8 @@ public class ShuffleClientSuiteJ {
                   Collections.emptySet(),
                   Collections.emptyMap(),
                   new byte[0],
-                  SerdeVersion.V1);
+                  SerdeVersion.V1,
+                  0L);
             });
 
     when(endpointRef.askSync(any(), any(), any(Integer.class), any(Long.class), any()))
@@ -822,7 +829,8 @@ public class ShuffleClientSuiteJ {
                   Collections.emptySet(),
                   Collections.emptyMap(),
                   new byte[0],
-                  SerdeVersion.V1);
+                  SerdeVersion.V1,
+                  0L);
             });
 
     shuffleClient =
@@ -889,7 +897,8 @@ public class ShuffleClientSuiteJ {
                   Collections.emptySet(),
                   Collections.emptyMap(),
                   new byte[0],
-                  SerdeVersion.V1);
+                  SerdeVersion.V1,
+                  0L);
             });
 
     shuffleClient =

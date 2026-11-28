@@ -409,6 +409,15 @@ public abstract class ShuffleClient {
 
   public abstract boolean isShuffleStageEnd(int shuffleId) throws Exception;
 
+  /**
+   * Where {@code failed} is now if decommission migration moved it, or null. Asks the
+   * LifecycleManager again when the cached file groups don't know.
+   */
+  public PartitionLocation locateMovedPartition(
+      int shuffleId, int partitionId, PartitionLocation failed) {
+    return null;
+  }
+
   // Reduce side read partition which is deduplicated by mapperId+mapperAttemptNum+batchId, batchId
   // is a self-incrementing variable hidden in the implementation when sending data.
   /**

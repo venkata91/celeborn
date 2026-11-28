@@ -258,7 +258,8 @@ object ControlMessages extends Logging {
       pushFailedBatches: util.Map[String, LocationPushFailedBatches] =
         Collections.emptyMap(),
       broadcast: Array[Byte] = Array.emptyByteArray,
-      serdeVersion: SerdeVersion = SerdeVersion.V1)
+      serdeVersion: SerdeVersion = SerdeVersion.V1,
+      fileGroupVersion: Long = 0L)
     extends MasterMessage
 
   object WorkerExclude {
@@ -799,10 +800,12 @@ object ControlMessages extends Logging {
           partitionIds,
           failedBatches,
           broadcast,
-          serdeVersion) =>
+          serdeVersion,
+          fileGroupVersion) =>
       val builder = PbGetReducerFileGroupResponse
         .newBuilder()
         .setStatus(status.getValue)
+        .setFileGroupVersion(fileGroupVersion)
       builder.putAllFileGroups(
         fileGroup.asScala.map { case (partitionId, fileGroup) =>
           val pbFileGroupBuilder = PbFileGroup.newBuilder()
@@ -1099,11 +1102,23 @@ object ControlMessages extends Logging {
     case pb: PbApplicationMetaRequest =>
       new TransportMessage(MessageType.APPLICATION_META_REQUEST, pb.toByteArray)
 
-    case pb: PbMigratePartitions =>
-      new TransportMessage(MessageType.MIGRATE_PARTITIONS, pb.toByteArray)
+    case pb: PbReleaseDecommissionShuffle =>
+      new TransportMessage(MessageType.RELEASE_DECOMMISSION_SHUFFLE, pb.toByteArray)
 
-    case pb: PbMigratePartitionsResponse =>
-      new TransportMessage(MessageType.MIGRATE_PARTITIONS_RESPONSE, pb.toByteArray)
+    case pb: PbReleaseDecommissionShuffleResponse =>
+      new TransportMessage(MessageType.RELEASE_DECOMMISSION_SHUFFLE_RESPONSE, pb.toByteArray)
+
+    case pb: PbImportPartitions =>
+      new TransportMessage(MessageType.IMPORT_PARTITIONS, pb.toByteArray)
+
+    case pb: PbGetImportStatus =>
+      new TransportMessage(MessageType.GET_IMPORT_STATUS, pb.toByteArray)
+
+    case pb: PbCancelImport =>
+      new TransportMessage(MessageType.CANCEL_IMPORT, pb.toByteArray)
+
+    case pb: PbImportStatusResponse =>
+      new TransportMessage(MessageType.IMPORT_STATUS_RESPONSE, pb.toByteArray)
   }
 
   // TODO change return type to GeneratedMessageV3
@@ -1360,7 +1375,8 @@ object ControlMessages extends Logging {
           attempts,
           partitionIds,
           pushFailedBatches,
-          broadcast)
+          broadcast,
+          fileGroupVersion = pbGetReducerFileGroupResponse.getFileGroupVersion)
 
       case GET_SHUFFLE_ID_VALUE =>
         message.getParsedPayload()
@@ -1619,11 +1635,23 @@ object ControlMessages extends Logging {
       case APPLICATION_META_REQUEST_VALUE =>
         PbApplicationMetaRequest.parseFrom(message.getPayload)
 
-      case MIGRATE_PARTITIONS_VALUE =>
-        PbMigratePartitions.parseFrom(message.getPayload)
+      case RELEASE_DECOMMISSION_SHUFFLE_VALUE =>
+        PbReleaseDecommissionShuffle.parseFrom(message.getPayload)
 
-      case MIGRATE_PARTITIONS_RESPONSE_VALUE =>
-        PbMigratePartitionsResponse.parseFrom(message.getPayload)
+      case RELEASE_DECOMMISSION_SHUFFLE_RESPONSE_VALUE =>
+        PbReleaseDecommissionShuffleResponse.parseFrom(message.getPayload)
+
+      case IMPORT_PARTITIONS_VALUE =>
+        PbImportPartitions.parseFrom(message.getPayload)
+
+      case GET_IMPORT_STATUS_VALUE =>
+        PbGetImportStatus.parseFrom(message.getPayload)
+
+      case CANCEL_IMPORT_VALUE =>
+        PbCancelImport.parseFrom(message.getPayload)
+
+      case IMPORT_STATUS_RESPONSE_VALUE =>
+        PbImportStatusResponse.parseFrom(message.getPayload)
 
       case REPORT_BARRIER_STAGE_ATTEMPT_FAILURE_VALUE =>
         PbReportBarrierStageAttemptFailure.parseFrom(message.getPayload)

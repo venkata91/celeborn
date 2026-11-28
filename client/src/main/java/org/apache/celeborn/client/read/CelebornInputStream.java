@@ -47,6 +47,7 @@ import org.apache.celeborn.common.network.client.TransportClient;
 import org.apache.celeborn.common.network.client.TransportClientFactory;
 import org.apache.celeborn.common.network.protocol.TransportMessage;
 import org.apache.celeborn.common.protocol.*;
+import org.apache.celeborn.common.protocol.message.StatusCode;
 import org.apache.celeborn.common.unsafe.Platform;
 import org.apache.celeborn.common.util.ExceptionMaker;
 import org.apache.celeborn.common.util.ExceptionUtils;
@@ -259,6 +260,8 @@ public abstract class CelebornInputStream extends InputStream {
     private PartitionReader currentReader;
     private final int fetchChunkMaxRetry;
     private int fetchChunkRetryCnt = 0;
+    // Set once the current file returned a chunk. From then on the read stays on that worker.
+    private boolean fileDataReturned = false;
     int retryWaitMs;
     private int fileIndex;
     private int position;
@@ -291,6 +294,7 @@ public abstract class CelebornInputStream extends InputStream {
     private final CommitMetadata aggregatedActualCommitMetadata = new CommitMetadata();
 
     private final boolean readSkewPartitionWithoutMapRange;
+    private final boolean locateMovedLocations;
 
     CelebornInputStreamImpl(
         CelebornConf conf,
@@ -391,6 +395,7 @@ public abstract class CelebornInputStream extends InputStream {
       this.fetchExcludedWorkerExpireTimeout = conf.clientFetchExcludedWorkerExpireTimeout();
       this.failedBatches = failedBatchSet;
       this.readSkewPartitionWithoutMapRange = readSkewPartitionWithoutMapRange;
+      this.locateMovedLocations = conf.clientShuffleDecommissionMigrationEnabled();
       this.numberOfSubPartitions = numberOfSubPartitions;
       this.currentIndexOfSubPartition = currentIndexOfSubPartition;
       this.fetchExcludedWorkers = fetchExcludedWorkers;
@@ -442,6 +447,7 @@ public abstract class CelebornInputStream extends InputStream {
       }
 
       fetchChunkRetryCnt = 0;
+      fileDataReturned = false;
 
       return new Tuple2(
           currentLocation, streamHandlers == null ? null : streamHandlers.get(fileIndex));
@@ -515,6 +521,19 @@ public abstract class CelebornInputStream extends InputStream {
             throw interruptedIOException(e);
           }
           lastException = e;
+          PartitionLocation moved = movedLocation(location, e);
+          if (moved != null) {
+            if (pbStreamHandler != null) {
+              endStream(location, pbStreamHandler);
+              pbStreamHandler = null;
+            }
+            if (!isPartitionMoved(e)) {
+              shuffleClient.excludeFailedFetchLocation(location.hostAndFetchPort(), e);
+            }
+            location = moved;
+            checkpointMetadata = Optional.empty();
+            continue;
+          }
           shuffleClient.excludeFailedFetchLocation(location.hostAndFetchPort(), e);
           fetchChunkRetryCnt++;
           if (location.hasPeer() && !readSkewPartitionWithoutMapRange) {
@@ -530,28 +549,7 @@ public abstract class CelebornInputStream extends InputStream {
                 location,
                 e);
             if (pbStreamHandler != null) {
-              try {
-                TransportClient client =
-                    clientFactory.createClient(location.getHost(), location.getFetchPort());
-                TransportMessage bufferStreamEnd =
-                    new TransportMessage(
-                        MessageType.BUFFER_STREAM_END,
-                        PbBufferStreamEnd.newBuilder()
-                            .setStreamType(StreamType.ChunkStream)
-                            .setStreamId(pbStreamHandler.getStreamId())
-                            .build()
-                            .toByteArray());
-                client.sendRpc(bufferStreamEnd.toByteBuffer());
-              } catch (InterruptedException | IOException | RuntimeException ex) {
-                if (isInterruption(ex)) {
-                  throw interruptedIOException(ex);
-                }
-                logger.warn(
-                    "Close {} stream {} failed",
-                    location.hostAndFetchPort(),
-                    pbStreamHandler.getStreamId(),
-                    ex);
-              }
+              endStream(location, pbStreamHandler);
               pbStreamHandler = null;
             }
             location = location.getPeer();
@@ -569,6 +567,69 @@ public abstract class CelebornInputStream extends InputStream {
       throw new CelebornIOException("createPartitionReader failed! " + location, lastException);
     }
 
+    private void endStream(PartitionLocation location, PbStreamHandler pbStreamHandler)
+        throws IOException {
+      try {
+        TransportClient client =
+            clientFactory.createClient(location.getHost(), location.getFetchPort());
+        TransportMessage bufferStreamEnd =
+            new TransportMessage(
+                MessageType.BUFFER_STREAM_END,
+                PbBufferStreamEnd.newBuilder()
+                    .setStreamType(StreamType.ChunkStream)
+                    .setStreamId(pbStreamHandler.getStreamId())
+                    .build()
+                    .toByteArray());
+        client.sendRpc(bufferStreamEnd.toByteBuffer());
+      } catch (InterruptedException | IOException | RuntimeException ex) {
+        if (isInterruption(ex)) {
+          throw interruptedIOException(ex);
+        }
+        logger.warn(
+            "Close {} stream {} failed",
+            location.hostAndFetchPort(),
+            pbStreamHandler.getStreamId(),
+            ex);
+      }
+    }
+
+    /**
+     * Where decommission migration moved {@code failed}, or null. Only for opening a file that
+     * hasn't returned data yet, since a reader that started on a worker finishes there. Asks only
+     * when there's no peer to try first, the peer failed too, or the worker said the location
+     * moved.
+     */
+    private PartitionLocation movedLocation(PartitionLocation failed, Exception e) {
+      if (!locateMovedLocations || fileDataReturned) {
+        return null;
+      }
+      if (!isPartitionMoved(e)
+          && fetchChunkRetryCnt == 0
+          && failed.hasPeer()
+          && !readSkewPartitionWithoutMapRange) {
+        return null;
+      }
+      PartitionLocation moved = shuffleClient.locateMovedPartition(shuffleId, partitionId, failed);
+      if (moved != null) {
+        logger.warn(
+            "Read of {} failed, it moved to {}, continue there",
+            failed,
+            moved.hostAndFetchPort(),
+            e);
+      }
+      return moved;
+    }
+
+    private static boolean isPartitionMoved(Throwable e) {
+      Throwable t = e;
+      for (int depth = 0; t != null && depth < 10; depth++, t = t.getCause()) {
+        if (t.getMessage() != null && t.getMessage().contains(StatusCode.PARTITION_MOVED.name())) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     private ByteBuf getNextChunk() throws IOException {
       while (fetchChunkRetryCnt < fetchChunkMaxRetry) {
         try {
@@ -579,7 +640,9 @@ public abstract class CelebornInputStream extends InputStream {
           if (!currentReader.hasNext()) {
             return null;
           }
-          return currentReader.next();
+          ByteBuf chunk = currentReader.next();
+          fileDataReturned = true;
+          return chunk;
         } catch (Exception e) {
           if (isInterruption(e)) {
             IOException interrupted = interruptedIOException(e);

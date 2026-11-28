@@ -947,6 +947,7 @@ private[celeborn] class Worker(
       }
       partitionsSorter.cleanup(expiredShuffleKeys)
       fetchHandler.cleanupExpiredShuffleKey(expiredShuffleKeys)
+      partitionMigrator.cleanup(expiredShuffleKeys)
       threadPool.execute(new Runnable {
         override def run(): Unit = {
           removeAppResourceConsumption(expiredApplicationIds.asScala)
@@ -1228,11 +1229,25 @@ private[celeborn] class Worker(
     val unreleasedShuffleKeys = pendingDecommissionShuffleKeys()
     if (unreleasedShuffleKeys.isEmpty) {
       logInfo(s"Waiting for all shuffle expired cost ${waitTime}ms.")
+      if (conf.workerDecommissionMigrationEnabled) drainFetchStreams(timeout - waitTime)
     } else {
       logWarning(s"Waiting for all shuffle expired cost ${waitTime}ms, " +
         s"unreleased shuffle: \n${unreleasedShuffleKeys.asScala.mkString("[", ", ", "]")}")
     }
     workerStatusManager.transitionState(State.Exit)
+  }
+
+  // A reader that started a file here finishes it here, so wait for open streams to close. A
+  // stream whose reader died without ending it goes away when its shuffle expires.
+  private def drainFetchStreams(budgetMs: Long): Unit = {
+    val start = System.currentTimeMillis()
+    def open: Int = fetchHandler.chunkStreamManager.getStreamsCount
+    logInfo(s"Waiting for $open open fetch streams to close.")
+    while (open > 0 && System.currentTimeMillis() - start < budgetMs) {
+      Thread.sleep(math.min(conf.workerDecommissionCheckInterval, 100L))
+    }
+    logInfo(s"Drained fetch streams for ${System.currentTimeMillis() - start}ms, " +
+      s"$open still open.")
   }
 
   // Shuffles whose locations all migrated are served by other workers now, so don't wait.

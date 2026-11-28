@@ -493,11 +493,14 @@ class ReducePartitionCommitHandler(
     } else {
       // LocalNettyRpcCallContext is for the UTs
       if (context.isInstanceOf[LocalNettyRpcCallContext]) {
+        // Read before the groups, so a reply never claims a newer version than its locations.
+        val version = fileGroupVersion(shuffleId)
         var response = GetReducerFileGroupResponse(
           StatusCode.SUCCESS,
           reducerFileGroupsMap.getOrDefault(shuffleId, JavaUtils.newConcurrentHashMap()),
           getMapperAttempts(shuffleId),
-          serdeVersion = serdeVersion)
+          serdeVersion = serdeVersion,
+          fileGroupVersion = version)
 
         // only check whether broadcast enabled for the UTs
         if (getReducerFileGroupResponseBroadcastEnabled) {
@@ -523,6 +526,7 @@ class ReducePartitionCommitHandler(
                 case None =>
               }
 
+              val version = fileGroupVersion(shuffleId)
               val returnedMsg = GetReducerFileGroupResponse(
                 StatusCode.SUCCESS,
                 reducerFileGroupsMap.getOrDefault(shuffleId, JavaUtils.newConcurrentHashMap()),
@@ -531,7 +535,8 @@ class ReducePartitionCommitHandler(
                   shufflePushFailedBatches.getOrDefault(
                     shuffleId,
                     new util.HashMap[String, LocationPushFailedBatches]()),
-                serdeVersion = serdeVersion)
+                serdeVersion = serdeVersion,
+                fileGroupVersion = version)
 
               // Size the payload that is sent, not a throwaway serialization of the response.
               val transportMsg = ControlMessages.toTransportMessage(returnedMsg)

@@ -119,8 +119,12 @@ enum MessageType {
   REGISTER_APPLICATION_INFO = 96;
   REQUEST_WORKERS = 97;
   REQUEST_WORKERS_RESPONSE = 98;
-  MIGRATE_PARTITIONS = 99;
-  MIGRATE_PARTITIONS_RESPONSE = 100;
+  RELEASE_DECOMMISSION_SHUFFLE = 99;
+  RELEASE_DECOMMISSION_SHUFFLE_RESPONSE = 100;
+  IMPORT_PARTITIONS = 101;
+  GET_IMPORT_STATUS = 102;
+  CANCEL_IMPORT = 103;
+  IMPORT_STATUS_RESPONSE = 104;
 }
 
 enum StreamType {
@@ -440,6 +444,9 @@ message PbGetReducerFileGroupResponse {
   map<string, PbLocationPushFailedBatches> pushFailedBatches = 5;
 
   bytes broadcast = 6;
+
+  // Bumped every time decommission migration moves a location of this shuffle.
+  int64 fileGroupVersion = 7;
 }
 
 message PbGetShuffleId {
@@ -642,20 +649,65 @@ message PbDestroyWorkerSlotsResponse {
   repeated string failedReplicas = 3;
 }
 
-// Sent by the LifecycleManager to a decommissioning worker. The worker pushes each committed
-// file to the reserved replica slot on the target worker.
-message PbMigratePartitions {
+// Sent by the LifecycleManager to a decommissioning worker once nothing in the shuffle's file
+// groups points at it, so decommission stops waiting for the shuffle.
+message PbReleaseDecommissionShuffle {
   string shuffleKey = 1;
-  // source file name (uniqueId-mode) -> target location
-  map<string, PbPartitionLocation> targets = 2;
-  // Every location of this shuffle has moved, so decommission can stop waiting for it.
-  bool releaseShuffle = 3;
 }
 
-message PbMigratePartitionsResponse {
+message PbReleaseDecommissionShuffleResponse {
   int32 status = 1;
-  repeated string migratedFileNames = 2;
-  repeated string failedFileNames = 3;
+}
+
+message PbImportPartition {
+  // Committed file on the source worker.
+  string sourceFileName = 1;
+  // Replica slot the LifecycleManager reserved on the destination.
+  PbPartitionLocation target = 2;
+  // Layout of the source file. The copy must match it exactly.
+  int64 fileSize = 3;
+  repeated int64 chunkOffsets = 4;
+}
+
+// Sent by the LifecycleManager to a destination worker, which pulls each file from the source's
+// fetch server in the background and acks right away.
+message PbImportPartitions {
+  int64 migrationId = 1;
+  string shuffleKey = 2;
+  string sourceHost = 3;
+  int32 sourceFetchPort = 4;
+  repeated PbImportPartition partitions = 5;
+}
+
+message PbGetImportStatus {
+  string shuffleKey = 1;
+  repeated string uniqueIds = 2;
+}
+
+// Stops the imports and forgets them. The LifecycleManager destroys the slots itself.
+message PbCancelImport {
+  string shuffleKey = 1;
+  repeated string uniqueIds = 2;
+}
+
+message PbImportStatus {
+  enum State {
+    UNKNOWN = 0;
+    RUNNING = 1;
+    DONE = 2;
+    FAILED = 3;
+  }
+  string uniqueId = 1;
+  int64 migrationId = 2;
+  State state = 3;
+  int64 bytes = 4;
+  string error = 5;
+}
+
+// Reply to PbImportPartitions, PbGetImportStatus and PbCancelImport.
+message PbImportStatusResponse {
+  int32 status = 1;
+  repeated PbImportStatus imports = 2;
 }
 
 message PbCheckForWorkerTimeout {

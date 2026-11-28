@@ -198,6 +198,7 @@ abstract class CommitHandler(
   def removeExpiredShuffle(shuffleId: Int): Unit = {
     reducerFileGroupsMap.remove(shuffleId)
     shufflePushFailedBatches.remove(shuffleId)
+    fileGroupVersions.remove(shuffleId)
   }
 
   def nextCommitEpoch(): Long = commitEpoch.incrementAndGet()
@@ -208,6 +209,15 @@ abstract class CommitHandler(
 
   // Called after locations in the file groups change, so readers don't get a stale reply.
   def invalidateReducerFileGroupCache(shuffleId: Int): Unit = {}
+
+  // Bumped each time decommission migration moves a location, so readers can tell a newer reply.
+  private val fileGroupVersions = JavaUtils.newConcurrentHashMap[Int, AtomicLong]()
+
+  def fileGroupVersion(shuffleId: Int): Long =
+    Option(fileGroupVersions.get(shuffleId)).map(_.get()).getOrElse(0L)
+
+  def bumpFileGroupVersion(shuffleId: Int): Long =
+    fileGroupVersions.computeIfAbsent(shuffleId, (_: Int) => new AtomicLong()).incrementAndGet()
 
   /**
    * For reduce partition if shuffle registered and corresponding map finished, reply true.

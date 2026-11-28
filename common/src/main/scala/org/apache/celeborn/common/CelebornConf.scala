@@ -999,6 +999,10 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
     new RpcTimeout(
       get(CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ASK_TIMEOUT).milli,
       CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ASK_TIMEOUT.key)
+  def clientShuffleDecommissionMigrationMaxAttempts: Int =
+    get(CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_MAX_ATTEMPTS)
+  def clientShuffleDecommissionMigrationRetryBackoff: Long =
+    get(CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_RETRY_BACKOFF)
   def appHeartbeatTimeoutMs: Long = get(APPLICATION_HEARTBEAT_TIMEOUT)
   def dfsExpireDirsTimeoutMS: Long = get(DFS_EXPIRE_DIRS_TIMEOUT)
   def appHeartbeatIntervalMs: Long = get(APPLICATION_HEARTBEAT_INTERVAL)
@@ -1403,8 +1407,10 @@ class CelebornConf(loadDefaults: Boolean) extends Cloneable with Logging with Se
   def workerDecommissionSignalCheckInterval: Long = get(WORKER_DECOMMISSION_SIGNAL_CHECK_INTERVAL)
   def workerDecommissionSignalFilePath: Option[String] = get(WORKER_DECOMMISSION_SIGNAL_FILE_PATH)
   def workerDecommissionMigrationEnabled: Boolean = get(WORKER_DECOMMISSION_MIGRATION_ENABLED)
-  def workerDecommissionMigrationPushBufferSize: Long =
-    get(WORKER_DECOMMISSION_MIGRATION_PUSH_BUFFER_SIZE)
+  def workerDecommissionMigrationImportThreads: Int =
+    get(WORKER_DECOMMISSION_MIGRATION_IMPORT_THREADS)
+  def testWorkerDecommissionMigrationImportChunkDelay: Long =
+    get(TEST_WORKER_DECOMMISSION_MIGRATION_IMPORT_CHUNK_DELAY)
 
   // //////////////////////////////////////////////////////
   //            Graceful Shutdown & Recover              //
@@ -4680,23 +4686,33 @@ object CelebornConf extends Logging {
   val WORKER_DECOMMISSION_MIGRATION_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.worker.decommission.migration.enabled")
       .categories("worker")
-      .doc("Prototype. When true, a decommissioning worker accepts requests from the " +
-        "LifecycleManager to copy its committed shuffle files to other workers, and stops " +
-        "waiting for a shuffle once every location of it has moved. Needs " +
+      .doc("Prototype. When true, the worker accepts requests from the LifecycleManager to " +
+        "pull committed shuffle files from a decommissioning worker into replica slots, and " +
+        "while decommissioning it stops waiting for a shuffle once the LifecycleManager has " +
+        "moved every location of it. It still waits for open fetch streams to close before it " +
+        "exits. Needs " +
         "`celeborn.client.shuffle.decommission.migration.enabled` on the application side.")
       .version("1.0.0")
       .booleanConf
       .createWithDefault(false)
 
-  val WORKER_DECOMMISSION_MIGRATION_PUSH_BUFFER_SIZE: ConfigEntry[Long] =
-    buildConf("celeborn.worker.decommission.migration.pushBufferSize")
+  val WORKER_DECOMMISSION_MIGRATION_IMPORT_THREADS: ConfigEntry[Int] =
+    buildConf("celeborn.worker.decommission.migration.import.threads")
       .categories("worker")
-      .doc("Max bytes of whole batches a decommissioning worker sends in one push when it " +
-        "copies a shuffle file to another worker.")
+      .doc("Number of files a worker pulls at once from decommissioning workers.")
       .version("1.0.0")
-      .bytesConf(ByteUnit.BYTE)
-      .checkValue(v => v > 0, "must be positive")
-      .createWithDefaultString("4m")
+      .intConf
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefault(4)
+
+  val TEST_WORKER_DECOMMISSION_MIGRATION_IMPORT_CHUNK_DELAY: ConfigEntry[Long] =
+    buildConf("celeborn.test.worker.decommission.migration.importChunkDelay")
+      .internal
+      .categories("test", "worker")
+      .doc("Sleep after each chunk a worker pulls from a decommissioning worker.")
+      .version("1.0.0")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .createWithDefault(0)
 
   val WORKER_GRACEFUL_SHUTDOWN_ENABLED: ConfigEntry[Boolean] =
     buildConf("celeborn.worker.graceful.shutdown.enabled")
@@ -5871,10 +5887,28 @@ object CelebornConf extends Logging {
     buildConf("celeborn.client.shuffle.decommission.migration.askTimeout")
       .categories("client")
       .version("1.0.0")
-      .doc("How long the LifecycleManager waits for a decommissioning worker to copy the " +
-        "files of one shuffle.")
+      .doc("Timeout of each decommission migration RPC the LifecycleManager sends. Copies " +
+        "run in the background, so this doesn't bound how long a copy takes.")
       .timeConf(TimeUnit.MILLISECONDS)
-      .createWithDefaultString("10min")
+      .createWithDefaultString("30s")
+
+  val CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_MAX_ATTEMPTS: ConfigEntry[Int] =
+    buildConf("celeborn.client.shuffle.decommission.migration.maxAttempts")
+      .categories("client")
+      .version("1.0.0")
+      .doc("How many times the LifecycleManager tries to move one partition location off a " +
+        "decommissioning worker before leaving it there.")
+      .intConf
+      .checkValue(_ > 0, "must be positive")
+      .createWithDefault(3)
+
+  val CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_RETRY_BACKOFF: ConfigEntry[Long] =
+    buildConf("celeborn.client.shuffle.decommission.migration.retryBackoff")
+      .categories("client")
+      .version("1.0.0")
+      .doc("How long the LifecycleManager waits before trying a failed location move again.")
+      .timeConf(TimeUnit.MILLISECONDS)
+      .createWithDefaultString("30s")
 
   val CLIENT_PUSH_STAGE_END_TIMEOUT: ConfigEntry[Long] =
     buildConf("celeborn.client.push.stageEnd.timeout")

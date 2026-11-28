@@ -348,6 +348,9 @@ public class FetchHandlerSuiteJ {
     Mockito.doReturn(storageManager).when(worker).storageManager();
     Mockito.doReturn(workerSource).when(worker).workerSource();
     Mockito.doReturn(partitionFilesSorter).when(worker).partitionsSorter();
+    PartitionMigrator partitionMigrator = mock(PartitionMigrator.class);
+    Mockito.doReturn(Collections.emptySet()).when(partitionMigrator).releasedShuffleKeys();
+    Mockito.doReturn(partitionMigrator).when(worker).partitionMigrator();
     fetchHandler0.init(worker);
     FetchHandler fetchHandler = spy(fetchHandler0);
     Mockito.doReturn(fileInfo).when(fetchHandler).getRawFileInfo(anyString(), anyString());

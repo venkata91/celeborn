@@ -308,7 +308,7 @@ class LifecycleManager(val appUniqueId: String, val conf: CelebornConf) extends 
     heartbeater.start()
     changePartitionManager.start()
     releasePartitionManager.start()
-    decommissionMigrationManager.foreach(registerWorkerStatusListener)
+    decommissionMigrationManager.foreach(_.start())
   }
 
   override def onStart(): Unit = {

@@ -34,7 +34,7 @@ import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.internal.Logging
 import org.apache.celeborn.common.meta.{WorkerInfo, WorkerPartitionLocationInfo}
 import org.apache.celeborn.common.metrics.MetricsSystem
-import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbMigratePartitions, StorageInfo}
+import org.apache.celeborn.common.protocol.{PartitionLocation, PartitionSplitMode, PartitionType, PbCancelImport, PbGetImportStatus, PbImportPartitions, PbReleaseDecommissionShuffle, StorageInfo}
 import org.apache.celeborn.common.protocol.message.ControlMessages._
 import org.apache.celeborn.common.protocol.message.StatusCode
 import org.apache.celeborn.common.rpc._
@@ -169,9 +169,22 @@ private[deploy] class Controller(
       checkAuth(context, Utils.splitShuffleKey(shuffleKey)._1)
       handleDestroy(context, shuffleKey, primaryLocations, replicaLocations, mockFailure)
 
-    case pb: PbMigratePartitions =>
+    case pb: PbReleaseDecommissionShuffle =>
+      // An empty key is a probe that releases nothing, so it has no app to check.
+      if (!pb.getShuffleKey.isEmpty) checkAuth(context, Utils.splitShuffleKey(pb.getShuffleKey)._1)
+      partitionMigrator.handleRelease(context, pb)
+
+    case pb: PbImportPartitions =>
       checkAuth(context, Utils.splitShuffleKey(pb.getShuffleKey)._1)
-      partitionMigrator.handle(context, pb)
+      partitionMigrator.handleImport(context, pb)
+
+    case pb: PbGetImportStatus =>
+      checkAuth(context, Utils.splitShuffleKey(pb.getShuffleKey)._1)
+      partitionMigrator.handleGetStatus(context, pb)
+
+    case pb: PbCancelImport =>
+      checkAuth(context, Utils.splitShuffleKey(pb.getShuffleKey)._1)
+      partitionMigrator.handleCancel(context, pb)
   }
 
   private def handleReserveSlots(
@@ -413,6 +426,9 @@ private[deploy] class Controller(
                 val fileWriter = location.asInstanceOf[WorkingPartition].getFileWriter
                 waitMapPartitionRegionFinished(fileWriter, shuffleCommitTimeout)
                 val bytes = fileWriter.close()
+                if (!isPrimary) {
+                  partitionMigrator.applyImportedLayout(shuffleKey, uniqueId, fileWriter)
+                }
                 if (bytes > 0L) {
                   logDebug(
                     s"Commit file $shuffleKey $uniqueId ${fileWriter.getFilePath} success fileSize: $bytes")

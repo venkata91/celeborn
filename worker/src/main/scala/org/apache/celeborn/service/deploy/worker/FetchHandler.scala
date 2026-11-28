@@ -59,6 +59,8 @@ class FetchHandler(
   var storageManager: StorageManager = _
   var partitionsSorter: PartitionFilesSorter = _
   var registered: Option[AtomicBoolean] = None
+  // Shuffles decommission migration moved elsewhere. New opens get PARTITION_MOVED.
+  private var movedShuffleKeys: util.Set[String] = util.Collections.emptySet()
 
   def init(worker: Worker): Unit = {
     workerSource.addGauge(WorkerSource.ACTIVE_CHUNK_STREAM_COUNT) { () =>
@@ -76,6 +78,7 @@ class FetchHandler(
     this.storageManager = worker.storageManager
     this.partitionsSorter = worker.partitionsSorter
     this.registered = Some(worker.registered)
+    this.movedShuffleKeys = worker.partitionMigrator.releasedShuffleKeys
   }
 
   def getChunkStreamManager: ChunkStreamManager = {
@@ -256,6 +259,12 @@ class FetchHandler(
       startIndex: Int,
       endIndex: Int,
       readLocalShuffle: Boolean = false): PbStreamHandlerOpt = {
+    if (movedShuffleKeys.contains(shuffleKey)) {
+      return PbStreamHandlerOpt.newBuilder().setStatus(StatusCode.PARTITION_MOVED.getValue)
+        .setErrorMsg(s"${StatusCode.PARTITION_MOVED.name()}: $shuffleKey $fileName moved off " +
+          "this decommissioning worker")
+        .build()
+    }
     try {
       logDebug(s"Received open stream request $shuffleKey $fileName $startIndex " +
         s"$endIndex get file name $fileName from client channel " +

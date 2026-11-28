@@ -161,6 +161,9 @@ public class ShuffleClientImpl extends ShuffleClient {
     public Map<String, LocationPushFailedBatches> pushFailedBatches;
     public int[] mapAttempts;
     public Set<Integer> partitionIds;
+    // The LifecycleManager's file group version, bumped when decommission migration moves a
+    // location.
+    public long version;
 
     ReduceFileGroups(
         Map<Integer, Set<PartitionLocation>> partitionGroups,
@@ -185,6 +188,7 @@ public class ShuffleClientImpl extends ShuffleClient {
       mapAttempts = fileGroups.mapAttempts;
       partitionIds = fileGroups.partitionIds;
       pushFailedBatches = fileGroups.pushFailedBatches;
+      version = fileGroups.version;
     }
   }
 
@@ -1988,14 +1992,14 @@ public class ShuffleClientImpl extends ShuffleClient {
               shuffleId,
               TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - getReducerFileGroupStartTime),
               response.fileGroup().size());
-          return Tuple3.apply(
+          ReduceFileGroups fileGroups =
               new ReduceFileGroups(
                   response.fileGroup(),
                   response.attempts(),
                   response.partitionIds(),
-                  response.pushFailedBatches()),
-              null,
-              null);
+                  response.pushFailedBatches());
+          fileGroups.version = response.fileGroupVersion();
+          return Tuple3.apply(fileGroups, null, null);
         case SHUFFLE_UNREGISTERED:
           logger.warn(
               "Request {} return {} for {}.", getReducerFileGroup, response.status(), shuffleId);
@@ -2074,6 +2078,63 @@ public class ShuffleClientImpl extends ShuffleClient {
     } else {
       return fileGroupTuple._1();
     }
+  }
+
+  @Override
+  public PartitionLocation locateMovedPartition(
+      int shuffleId, int partitionId, PartitionLocation failed) {
+    Tuple3<ReduceFileGroups, String, Exception> cached = reduceFileGroupsMap.get(shuffleId);
+    PartitionLocation moved =
+        cached == null ? null : findMovedLocation(cached._1(), partitionId, failed);
+    if (moved != null) {
+      return moved;
+    }
+    synchronized (fileGroupLoadLocks.computeIfAbsent(shuffleId, id -> new Object())) {
+      // Another task may have refreshed the cache while we waited.
+      cached = reduceFileGroupsMap.get(shuffleId);
+      moved = cached == null ? null : findMovedLocation(cached._1(), partitionId, failed);
+      if (moved != null) {
+        return moved;
+      }
+      Tuple3<ReduceFileGroups, String, Exception> loaded = loadFileGroupInternal(shuffleId, false);
+      if (loaded._1() == null) {
+        logger.warn(
+            "Failed to reload file groups of shuffle {} to find {}: {}",
+            shuffleId,
+            failed,
+            loaded._2());
+        return null;
+      }
+      if (cached == null || cached._1() == null || cached._1().version < loaded._1().version) {
+        reduceFileGroupsMap.put(shuffleId, loaded);
+      }
+      return findMovedLocation(loaded._1(), partitionId, failed);
+    }
+  }
+
+  // Same unique id on a worker that is neither the failed one nor its peer.
+  private static PartitionLocation findMovedLocation(
+      ReduceFileGroups fileGroups, int partitionId, PartitionLocation failed) {
+    if (fileGroups == null || fileGroups.partitionGroups == null) {
+      return null;
+    }
+    Set<PartitionLocation> locations = fileGroups.partitionGroups.get(partitionId);
+    if (locations == null) {
+      return null;
+    }
+    String failedAddress = failed.hostAndFetchPort();
+    String peerAddress = failed.hasPeer() ? failed.getPeer().hostAndFetchPort() : null;
+    for (PartitionLocation location : locations) {
+      for (PartitionLocation candidate : new PartitionLocation[] {location, location.getPeer()}) {
+        if (candidate != null
+            && candidate.getUniqueId().equals(failed.getUniqueId())
+            && !candidate.hostAndFetchPort().equals(failedAddress)
+            && !candidate.hostAndFetchPort().equals(peerAddress)) {
+          return candidate;
+        }
+      }
+    }
+    return null;
   }
 
   protected String loadFileGroupException(int shuffleId, int partitionId, String exceptionMsg) {

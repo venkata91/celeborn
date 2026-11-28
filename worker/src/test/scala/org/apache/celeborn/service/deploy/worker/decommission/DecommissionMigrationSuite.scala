@@ -85,9 +85,15 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
         classOf[TargetedDecommissionSignalChecker].getName,
       CelebornConf.WORKER_DECOMMISSION_SIGNAL_CHECK_INTERVAL.key -> "200ms",
       CelebornConf.WORKER_DECOMMISSION_CHECK_INTERVAL.key -> "500ms",
-      CelebornConf.WORKER_DECOMMISSION_FORCE_EXIT_TIMEOUT.key -> "10min")
+      CelebornConf.WORKER_DECOMMISSION_FORCE_EXIT_TIMEOUT.key -> "10min",
+      // Small flushes and chunks give each file several chunks, so the layout check means
+      // something.
+      CelebornConf.WORKER_FLUSHER_BUFFER_SIZE.key -> "4k",
+      CelebornConf.SHUFFLE_CHUNK_SIZE.key -> "4k",
+      // Every copy takes at least this long, longer than the slow test's askTimeout.
+      CelebornConf.TEST_WORKER_DECOMMISSION_MIGRATION_IMPORT_CHUNK_DELAY.key -> "500ms")
     // Each test retires one worker, and the replicated case still needs three after that.
-    val (master, _) = setupMiniClusterWithRandomPorts(workerConf = workerConf, workerNum = 5)
+    val (master, _) = setupMiniClusterWithRandomPorts(workerConf = workerConf, workerNum = 6)
     masterPort = master.conf.masterPort
   }
 
@@ -106,13 +112,21 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
    * Runs a two-mapper shuffle and decommissions the worker holding the most slots, either after
    * the stage ends or between the two mappers, then reads every partition back.
    */
-  private def runDecommission(app: String, replicate: Boolean, midStage: Boolean): Unit = {
+  private def runDecommission(
+      app: String,
+      replicate: Boolean,
+      midStage: Boolean,
+      extraClientConf: Map[String, String] = Map.empty): Unit = {
     val clientConf = new CelebornConf()
       .set(CelebornConf.MASTER_ENDPOINTS.key, s"localhost:$masterPort")
       .set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED.key, replicate.toString)
       .set(CelebornConf.CLIENT_PUSH_BUFFER_MAX_SIZE.key, "256K")
       .set(CelebornConf.APPLICATION_HEARTBEAT_INTERVAL.key, "1s")
       .set(CelebornConf.CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ENABLED.key, "true")
+      .set(CelebornConf.CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_RETRY_BACKOFF.key, "1s")
+      // The payloads repeat, so compressed batches stay under one 4k chunk.
+      .set(CelebornConf.SHUFFLE_COMPRESSION_CODEC.key, "none")
+    extraClientConf.foreach { case (k, v) => clientConf.set(k, v) }
     val lifecycleManager = new LifecycleManager(app, clientConf)
     val shuffleClient = new ShuffleClientImpl(app, clientConf, UserIdentifier("mock", "mock"))
     shuffleClient.setupLifecycleManagerRef(lifecycleManager.self)
@@ -173,6 +187,11 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
           locationsWithPeers(groups).filter(_.getWorker.toUniqueId == victimId)
             .map(_.getUniqueId).toSet
         }
+      // Layout of every committed copy before the move: unique id -> (worker, size, offsets).
+      val layoutBefore = locationsWithPeers(groups).map { l =>
+        (l.getUniqueId, l.getWorker.toUniqueId) ->
+          (l.getStorageInfo.getFileSize, new java.util.ArrayList(l.getStorageInfo.getChunkOffsets))
+      }.toMap
       if (!midStage) {
         assert(victimIds.nonEmpty)
         startDecommission()
@@ -194,6 +213,23 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
       if (!replicate) {
         // With replication off only migration creates replica locations.
         assert(after.exists(_.getMode == PartitionLocation.Mode.REPLICA))
+      }
+
+      // A copy is on a worker that didn't hold that unique id before, and it must have the same
+      // chunk boundaries as the victim's file, since skewed reads split partitions by chunk.
+      val copies = after.filterNot(l =>
+        layoutBefore.contains((l.getUniqueId, l.getWorker.toUniqueId)))
+      assert(copies.nonEmpty)
+      copies.foreach { copy =>
+        val source = layoutBefore((copy.getUniqueId, victimId))
+        assert(copy.getStorageInfo.getFileSize == source._1, copy)
+        assert(copy.getStorageInfo.getChunkOffsets == source._2, copy)
+      }
+      // Mid-stage, the victim's files only hold mapper 0's one batch, so they have one chunk.
+      if (!midStage) {
+        assert(
+          copies.exists(_.getStorageInfo.getChunkOffsets.size > 2),
+          "at least one moved file should have more than one chunk")
       }
 
       (0 until numPartitions).foreach { partitionId =>
@@ -224,5 +260,16 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
 
   test("decommission between mappers revives new writes and migrates committed data") {
     runDecommission("app-decommission-mid-stage", replicate = false, midStage = true)
+  }
+
+  // Each copy takes at least one 500ms chunk delay, longer than any single RPC may wait. The
+  // RPCs only start, poll and commit copies, so the move still finishes.
+  test("copies slower than the migration ask timeout still finish") {
+    runDecommission(
+      "app-decommission-slow-copy",
+      replicate = false,
+      midStage = false,
+      extraClientConf =
+        Map(CelebornConf.CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ASK_TIMEOUT.key -> "300ms"))
   }
 }
