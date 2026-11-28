@@ -126,7 +126,7 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
           })
       if (task.submitted.compareAndSet(false, true)) task.submit()
       task.toPb
-    }
+    }.toSeq
     context.reply(response(StatusCode.SUCCESS, tasks))
   }
 
@@ -134,7 +134,7 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
     val statuses = request.getUniqueIdsList.asScala.map { uniqueId =>
       Option(copies.get(key(request.getShuffleKey, uniqueId))).map(_.toPb)
         .getOrElse(unknown(uniqueId))
-    }
+    }.toSeq
     context.reply(response(StatusCode.SUCCESS, statuses))
   }
 
