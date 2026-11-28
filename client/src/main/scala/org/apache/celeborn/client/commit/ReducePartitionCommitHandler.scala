@@ -612,8 +612,9 @@ class ReducePartitionCommitHandler(
       response: GetReducerFileGroupResponse): GetReducerFileGroupResponse = {
     val broadcast = withBroadcastLock(shuffleId) {
       val live = Option(broadcastVersions.get(shuffleId)).map(_.longValue())
-      if (live.exists(_ > version)) {
-        // Built from groups older than the live broadcast, so don't replace it.
+      if (live.exists(_ > version) || version < fileGroupVersion(shuffleId)) {
+        // Built from groups a swap has replaced. A broadcast of them would be retired by the next
+        // build, which would destroy the one before it while executors may still hold it.
         None
       } else {
         // The Spark side hands back a shuffle's existing broadcast, so drop an older one first.

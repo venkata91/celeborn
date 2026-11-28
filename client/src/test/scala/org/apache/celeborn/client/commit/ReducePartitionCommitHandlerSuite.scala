@@ -24,7 +24,7 @@ import scala.collection.JavaConverters._
 
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.{any, anyInt, eq => eqTo}
-import org.mockito.Mockito.{mock, never, spy, times, verify, when}
+import org.mockito.Mockito.{doAnswer, mock, never, spy, times, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 
@@ -153,6 +153,42 @@ class ReducePartitionCommitHandlerSuite extends CelebornFunSuite {
       anyInt(),
       any(classOf[GetReducerFileGroupResponse]))
     serializedMessagesOf(remote, 2).foreach(assertWholeResponse)
+  }
+
+  test("a reply built from groups a swap replaced doesn't broadcast them") {
+    val cache = new BroadcastCache
+    var retired = 0
+    doAnswer(new Answer[Unit] {
+      override def answer(invocation: InvocationOnMock): Unit = {
+        retired += 1
+        cache.invalidate()
+      }
+    }).when(cache.lifecycleManager).retiredBroadcastGetReducerFileGroupResponse(anyInt())
+    val handler = spy[ReducePartitionCommitHandler](newBroadcastHandler(cache))
+    val remote = newRemoteContext()
+    handler.handleGetReducerFileGroup(remote.context, shuffleId, SerdeVersion.V1)
+
+    // The next reply reads version 0, then a swap moves the groups to version 1.
+    var swapPending = true
+    doAnswer(new Answer[Long] {
+      override def answer(invocation: InvocationOnMock): Long = {
+        val version = invocation.callRealMethod().asInstanceOf[Long]
+        if (swapPending) {
+          swapPending = false
+          handler.bumpFileGroupVersion(shuffleId)
+          handler.invalidateReducerFileGroupCache(shuffleId)
+        }
+        version
+      }
+    }).when(handler).fileGroupVersion(shuffleId)
+    handler.handleGetReducerFileGroup(remote.context, shuffleId, SerdeVersion.V1)
+    handler.handleGetReducerFileGroup(remote.context, shuffleId, SerdeVersion.V1)
+
+    // Only the swap retires a broadcast, so executors holding the first one can still read it.
+    assert(retired == 1)
+    val replies = serializedMessagesOf(remote, 3)
+    assertWholeResponse(replies(1))
+    assert(replies(2).asInstanceOf[GetReducerFileGroupResponse].broadcast.nonEmpty)
   }
 
   /** Asserts that a serialized message carries this shuffle's file group, not a broadcast. */

@@ -72,6 +72,9 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
 
   // Destination side: migration id of each slot a migration reserved.
   private val tags = new ConcurrentHashMap[String, java.lang.Long]()
+  // Slots a migration destroyed before reserving them. The controller runs messages concurrently,
+  // so a reserve that timed out can run after the destroy that followed it.
+  private val destroyedEarly = ConcurrentHashMap.newKeySet[String]()
   private val reserveLock = new Object
   // A checksum reads the whole copy, so it runs here rather than on the commit pool.
   private val checksumPool = ThreadUtils.newDaemonCachedThreadPool(
@@ -79,6 +82,9 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
     filesPerDisk * math.max(1, worker.storageManager.mountPoints.size))
 
   private def key(shuffleKey: String, uniqueId: String): String = s"$shuffleKey-$uniqueId"
+
+  private def key(shuffleKey: String, uniqueId: String, migrationId: Long): String =
+    s"$shuffleKey-$uniqueId-$migrationId"
 
   def handleRelease(context: RpcCallContext, request: PbReleaseDecommissionShuffle): Unit = {
     val state = worker.workerStatusManager.getWorkerState()
@@ -165,8 +171,12 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
       migrationId: Long,
       locations: Seq[PartitionLocation])(reserve: => Boolean): Unit = reserveLock.synchronized {
     val held = locations.map(_.getUniqueId).filter(holds(shuffleKey, _))
-    if (held.nonEmpty) {
-      val msg = s"Already holds ${held.mkString(",")} of $shuffleKey"
+    val destroyed =
+      locations.count(l => destroyedEarly.remove(key(shuffleKey, l.getUniqueId, migrationId))) > 0
+    if (destroyed || held.nonEmpty) {
+      val msg =
+        if (destroyed) s"Migration $migrationId of $shuffleKey was already destroyed"
+        else s"Already holds ${held.mkString(",")} of $shuffleKey"
       logWarning(s"Refuse migration $migrationId reserve. $msg.")
       context.reply(ReserveSlotsResponse(StatusCode.RESERVE_SLOTS_FAILED, msg))
     } else if (reserve) {
@@ -178,7 +188,9 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
   def untag(shuffleKey: String, migrationId: Long, uniqueIds: JList[String]): JList[String] =
     reserveLock.synchronized {
       uniqueIds.asScala.filter { uniqueId =>
-        tags.remove(key(shuffleKey, uniqueId), migrationId)
+        val tagged = tags.remove(key(shuffleKey, uniqueId), migrationId)
+        if (!tagged) destroyedEarly.add(key(shuffleKey, uniqueId, migrationId))
+        tagged
       }.asJava
     }
 
@@ -229,6 +241,7 @@ private[worker] class PartitionMigrator(conf: CelebornConf, worker: Worker) exte
     }
     expiredShuffleKeys.asScala.foreach { shuffleKey =>
       tags.keySet().removeIf(_.startsWith(s"$shuffleKey-"))
+      destroyedEarly.removeIf(_.startsWith(s"$shuffleKey-"))
     }
   }
 

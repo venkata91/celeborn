@@ -38,6 +38,9 @@ import org.apache.celeborn.common.CelebornConf
 import org.apache.celeborn.common.identity.UserIdentifier
 import org.apache.celeborn.common.protocol.{PartitionLocation, StorageInfo}
 import org.apache.celeborn.common.protocol.PbWorkerStatus.State
+import org.apache.celeborn.common.protocol.message.ControlMessages.ReserveSlotsResponse
+import org.apache.celeborn.common.protocol.message.StatusCode
+import org.apache.celeborn.common.rpc.{RpcAddress, RpcCallContext}
 import org.apache.celeborn.common.util.{CelebornExitKind, PbSerDeUtils, ThreadUtils, Utils}
 import org.apache.celeborn.service.deploy.MiniClusterFeature
 import org.apache.celeborn.service.deploy.worker.Worker
@@ -503,5 +506,34 @@ class DecommissionMigrationSuite extends AnyFunSuite with MiniClusterFeature
     } finally {
       app.close()
     }
+  }
+
+  test("a migration reserve that runs after its destroy is refused") {
+    val migrator = liveWorkers.head.partitionMigrator
+    val shuffleKey = "app-decommission-late-reserve-1"
+    val loc = new PartitionLocation(0, 0, "localhost", 1, 2, 3, 4, PartitionLocation.Mode.REPLICA)
+    val replies = new java.util.ArrayList[Any]()
+    val context = new RpcCallContext {
+      override def reply(response: Any): Unit = replies.add(response)
+      override def sendFailure(e: Throwable): Unit = throw e
+      override def senderAddress: RpcAddress = null
+    }
+    var reserves = 0
+
+    // The worker runs messages concurrently, so the destroy that follows a timed-out reserve can
+    // run first.
+    assert(migrator.untag(shuffleKey, 7L, Collections.singletonList(loc.getUniqueId)).isEmpty)
+    migrator.reserveTagged(context, shuffleKey, 7L, Seq(loc)) { reserves += 1; true }
+    assert(reserves == 0)
+    assert(replies.asScala.map(_.asInstanceOf[ReserveSlotsResponse].status) ==
+      Seq(StatusCode.RESERVE_SLOTS_FAILED))
+    assert(!migrator.isTagged(shuffleKey, loc.getUniqueId))
+
+    // A later move of the same partition can still come here.
+    migrator.reserveTagged(context, shuffleKey, 8L, Seq(loc)) { reserves += 1; true }
+    assert(reserves == 1)
+    assert(migrator.isTagged(shuffleKey, loc.getUniqueId))
+    migrator.cleanup(Collections.singleton(shuffleKey))
+    assert(migrator.tagged(shuffleKey) == 0)
   }
 }

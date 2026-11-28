@@ -24,10 +24,12 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -52,6 +54,7 @@ import org.apache.celeborn.client.ShuffleClient;
 import org.apache.celeborn.client.security.CryptoHandler;
 import org.apache.celeborn.common.CelebornConf;
 import org.apache.celeborn.common.exception.CelebornIOException;
+import org.apache.celeborn.common.network.client.ChunkReceivedCallback;
 import org.apache.celeborn.common.network.client.TransportClient;
 import org.apache.celeborn.common.network.client.TransportClientFactory;
 import org.apache.celeborn.common.network.protocol.TransportMessage;
@@ -59,6 +62,7 @@ import org.apache.celeborn.common.protocol.MessageType;
 import org.apache.celeborn.common.protocol.PartitionLocation;
 import org.apache.celeborn.common.protocol.PbStreamHandler;
 import org.apache.celeborn.common.protocol.StorageInfo;
+import org.apache.celeborn.common.protocol.message.StatusCode;
 import org.apache.celeborn.common.util.ExceptionMaker;
 
 /** Tests for CelebornInputStream peer failover and interruption handling. */
@@ -285,6 +289,77 @@ public class CelebornInputStreamPeerFailoverTest {
         new TestMetricsCallback(),
         false,
         Optional.<CryptoHandler>empty());
+  }
+
+  /**
+   * A stream opened before its worker released the shuffle gets PARTITION_MOVED on its first fetch.
+   * Going to the copy isn't a retry, so it works with one try per file.
+   */
+  @Test
+  public void testMovedBeforeFirstChunkDoesNotUseARetry() throws Exception {
+    conf.set(CelebornConf.CLIENT_PUSH_REPLICATE_ENABLED().key(), "false");
+    conf.set(CelebornConf.CLIENT_FETCH_MAX_RETRIES_FOR_EACH_REPLICA().key(), "1");
+    conf.set(CelebornConf.CLIENT_SHUFFLE_DECOMMISSION_MIGRATION_ENABLED().key(), "true");
+    IOException moved = new IOException(StatusCode.PARTITION_MOVED.name() + ": released");
+    TransportClient source = mock(TransportClient.class);
+    when(source.sendRpcSync(any(ByteBuffer.class), anyLong())).thenThrow(moved);
+    doAnswer(
+            invocation -> {
+              invocation
+                  .<ChunkReceivedCallback>getArgument(3)
+                  .onFailure(invocation.<Integer>getArgument(1), moved);
+              return null;
+            })
+        .when(source)
+        .fetchChunk(anyLong(), anyInt(), anyLong(), any(ChunkReceivedCallback.class));
+    // The copy is empty, so the read ends once it gets there.
+    TransportClient copy = mock(TransportClient.class);
+    when(copy.sendRpcSync(any(ByteBuffer.class), anyLong()))
+        .thenReturn(
+            new TransportMessage(
+                    MessageType.STREAM_HANDLER,
+                    PbStreamHandler.newBuilder()
+                        .setStreamId(456L)
+                        .setNumChunks(0)
+                        .build()
+                        .toByteArray())
+                .toByteBuffer());
+    when(clientFactory.createClient(anyString(), anyInt()))
+        .thenAnswer(invocation -> PRIMARY_HOST.equals(invocation.getArgument(0)) ? source : copy);
+    when(shuffleClient.locateMovedPartition(anyInt(), anyInt(), any(), anyBoolean()))
+        .thenReturn(createPartitionLocation(REPLICA_HOST));
+
+    ArrayList<PartitionLocation> locations = new ArrayList<>();
+    locations.add(createPartitionLocation(PRIMARY_HOST));
+    ArrayList<PbStreamHandler> streamHandlers = new ArrayList<>();
+    streamHandlers.add(PbStreamHandler.newBuilder().setStreamId(123L).setNumChunks(1).build());
+    CelebornInputStream inputStream =
+        CelebornInputStream.create(
+            conf,
+            clientFactory,
+            SHUFFLE_KEY,
+            locations,
+            streamHandlers,
+            new int[] {0},
+            new HashMap<>(),
+            new HashMap<>(),
+            0,
+            1L,
+            0,
+            100,
+            fetchExcludedWorkers,
+            shuffleClient,
+            1,
+            1,
+            0,
+            null,
+            new TestMetricsCallback(),
+            false,
+            Optional.<CryptoHandler>empty());
+
+    assertEquals(-1, inputStream.read());
+    verify(shuffleClient, times(1)).locateMovedPartition(anyInt(), anyInt(), any(), anyBoolean());
+    verify(copy, times(1)).sendRpcSync(any(ByteBuffer.class), anyLong());
   }
 
   @Test

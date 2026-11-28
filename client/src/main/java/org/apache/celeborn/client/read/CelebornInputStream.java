@@ -690,12 +690,12 @@ public abstract class CelebornInputStream extends InputStream {
           }
           if (locateMovedLocations && !fileDataReturned && isPartitionMoved(e)) {
             // The worker released this file before we read any of it. Opening it again gets
-            // PARTITION_MOVED, which looks up the copy.
+            // PARTITION_MOVED, which looks up the copy. That isn't a retry, and it can't repeat on
+            // one worker, since a release is final.
             logger.warn(
                 "Fetch from {} got PARTITION_MOVED before any data, open it again",
                 currentReader.getLocation(),
                 e);
-            fetchChunkRetryCnt++;
             currentReader.close();
             currentReader = createReaderWithRetry(currentReader.getLocation(), null);
             continue;
